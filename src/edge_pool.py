@@ -10,6 +10,7 @@ Tor/custom egress never validate or mark edges bad.
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -41,8 +42,10 @@ TRACE_PATH = "/cdn-cgi/trace"
 
 _STATUS_RE = re.compile(r"^HTTP/\d+(?:\.\d+)?\s+2\d\d\b")
 _CACHE_LOCK = threading.Lock()
+_VALIDATE_LOCK = threading.Lock()
 _REFRESH_LOCK = threading.Lock()
 _REFRESH_ACTIVE: set[str] = set()
+_CACHE_FILE_LOCK_TIMEOUT = 10.0
 
 
 def _lane_dir(lane_dir: Path | str | None) -> Path:
@@ -288,11 +291,60 @@ def load_cache(lane_dir: Path | str | None = None) -> dict:
 
 
 def _save_cache(data: dict, lane_dir: Path | str | None = None) -> None:
-    path = cache_path(lane_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(path)
+    # Unique temp file per write: proxy and dashboard are separate processes and
+    # may persist the same cache concurrently. A fixed ``.tmp`` name lets one
+    # process truncate the other's half-written JSON before either replaces it.
+    ouc_common.atomic_write_text(
+        cache_path(lane_dir), json.dumps(data, indent=2, sort_keys=True)
+    )
+
+
+@contextlib.contextmanager
+def _cache_file_lock(lane_dir: Path | str | None = None):
+    """Serialize read-modify-write cycles across proxy and dashboard processes."""
+    lock_path = cache_path(lane_dir).with_name(CACHE_FILENAME + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+b")
+    locked = False
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            deadline = time.monotonic() + _CACHE_FILE_LOCK_TIMEOUT
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("timed out waiting for edge cache lock")
+                    time.sleep(0.02)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        try:
+            if locked:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
 
 
 def gate_label(gate: dict | None) -> str:
@@ -473,6 +525,34 @@ def refresh_pool(
     now: float | None = None,
 ) -> dict:
     """Discover candidates, validate them in parallel, and persist the cache."""
+    # One validation at a time per process, so two refresh callers cannot probe
+    # the same pool and overwrite each other's newer result.
+    with _VALIDATE_LOCK:
+        return _refresh_pool_locked(
+            lane_dir,
+            force=force,
+            timeout=timeout,
+            workers=workers,
+            gate=gate,
+            include_seed=include_seed,
+            discover_fn=discover_fn,
+            validate_fn=validate_fn,
+            now=now,
+        )
+
+
+def _refresh_pool_locked(
+    lane_dir: Path | str | None = None,
+    *,
+    force: bool = False,
+    timeout: float = VALIDATE_TIMEOUT,
+    workers: int = MAX_VALIDATE_WORKERS,
+    gate: dict | None = None,
+    include_seed: bool = True,
+    discover_fn=None,
+    validate_fn=None,
+    now: float | None = None,
+) -> dict:
     now_ts = float(time.time() if now is None else now)
     gate_info = gate if isinstance(gate, dict) else health_gate()
     existing_cache = load_cache(lane_dir)
@@ -561,53 +641,106 @@ def refresh_pool(
         return existing
 
     with _CACHE_LOCK:
-        latest = load_cache(lane_dir)
-        latest_edges = latest.get("edges") if isinstance(latest.get("edges"), dict) else {}
-        new_edges: dict[str, dict] = {}
-        for addr in candidates:
-            raw = results.get(addr) or {"ok": False, "error": "probe did not run"}
-            previous = latest_edges.get(addr) if isinstance(latest_edges.get(addr), dict) else {}
-            origins = list(
-                dict.fromkeys(
-                    [*(origins_map.get(addr) or []), *(previous.get("origins") or [])]
+        with _cache_file_lock(lane_dir):
+            latest = load_cache(lane_dir)
+            latest_edges = latest.get("edges") if isinstance(latest.get("edges"), dict) else {}
+            latest_checked_at = int(latest.get("checked_at") or 0)
+            snapshot_checked_at = int(existing_cache.get("checked_at") or 0)
+            if (
+                latest_checked_at > 0
+                and latest_checked_at != snapshot_checked_at
+                and latest_checked_at >= int(now_ts)
+            ):
+                # Another process finished a validation started at the same time
+                # or later than ours while we were probing. Its evidence is newer;
+                # do not replace it.
+                result = summarize_cache(
+                    latest, lane_dir=lane_dir, now=now_ts, gate=gate_info
                 )
+                result.update({"refreshed": False, "skipped": "superseded", "error": ""})
+                return result
+            if gate is None:
+                # The route may have dropped or rotated while probes were in
+                # flight. Re-check the health gate before committing so an
+                # outage is never recorded as validated edge truth.
+                try:
+                    fresh_gate = health_gate()
+                except Exception as exc:
+                    fresh_gate = {
+                        "ok": False,
+                        "reason": f"health_gate_error: {type(exc).__name__}",
+                    }
+                if not isinstance(fresh_gate, dict) or not fresh_gate.get("ok"):
+                    fresh_gate = fresh_gate if isinstance(fresh_gate, dict) else {}
+                    result = summarize_cache(
+                        latest, lane_dir=lane_dir, now=now_ts, gate=fresh_gate
+                    )
+                    result.update(
+                        {
+                            "refreshed": False,
+                            "skipped": str(fresh_gate.get("reason") or "gated"),
+                            "error": "",
+                        }
+                    )
+                    return result
+                gate_info = fresh_gate
+            snapshot_edges = (
+                existing_cache.get("edges")
+                if isinstance(existing_cache.get("edges"), dict)
+                else {}
             )
-            ok = bool(raw.get("ok"))
-            tls_ms = raw.get("tls_ms")
-            tcp_ms = raw.get("tcp_ms")
-            new_edges[addr] = {
-                "addr": addr,
-                "ok": ok,
-                "status": str(raw.get("status") or "")[:120],
-                "colo": str(raw.get("colo") or "")[:16],
-                "egress": str(raw.get("egress") or "")[:64],
-                "tcp_ms": int(tcp_ms) if isinstance(tcp_ms, (int, float)) else None,
-                "tls_ms": int(tls_ms) if isinstance(tls_ms, (int, float)) else None,
-                "error": "" if ok else str(raw.get("error") or "probe failed")[:240],
-                "checked_at": int(now_ts),
-                "origins": origins,
-                "runtime": _normalize_runtime(previous.get("runtime")),
-            }
-        data = {
-            "version": 1,
-            "updated_at": int(now_ts),
-            "checked_at": int(now_ts),
-            "ttl_seconds": int(HEALTH_TTL_SECONDS),
-            "gate": gate_info,
-            "edges": new_edges,
-        }
-        try:
-            _save_cache(data, lane_dir)
-        except Exception as exc:
-            result = summarize_cache(data, lane_dir=lane_dir, now=now_ts, gate=gate_info)
-            result.update(
-                {
-                    "refreshed": False,
-                    "skipped": "",
-                    "error": f"cache write failed: {type(exc).__name__}: {exc}",
+            new_edges: dict[str, dict] = {}
+            for addr in candidates:
+                raw = results.get(addr) or {"ok": False, "error": "probe did not run"}
+                previous = latest_edges.get(addr) if isinstance(latest_edges.get(addr), dict) else {}
+                origins = list(
+                    dict.fromkeys(
+                        [*(origins_map.get(addr) or []), *(previous.get("origins") or [])]
+                    )
+                )
+                ok = bool(raw.get("ok"))
+                tls_ms = raw.get("tls_ms")
+                tcp_ms = raw.get("tcp_ms")
+                new_edges[addr] = {
+                    "addr": addr,
+                    "ok": ok,
+                    "status": str(raw.get("status") or "")[:120],
+                    "colo": str(raw.get("colo") or "")[:16],
+                    "egress": str(raw.get("egress") or "")[:64],
+                    "tcp_ms": int(tcp_ms) if isinstance(tcp_ms, (int, float)) else None,
+                    "tls_ms": int(tls_ms) if isinstance(tls_ms, (int, float)) else None,
+                    "error": "" if ok else str(raw.get("error") or "probe failed")[:240],
+                    "checked_at": int(now_ts),
+                    "origins": origins,
+                    "runtime": _normalize_runtime(previous.get("runtime")),
                 }
-            )
-            return result
+            for addr, entry in latest_edges.items():
+                if addr in new_edges or not isinstance(entry, dict):
+                    continue
+                if addr not in snapshot_edges:
+                    # Runtime feedback recorded an edge that was not in the
+                    # cache when validation started; keep that evidence.
+                    new_edges[addr] = entry
+            data = {
+                "version": 1,
+                "updated_at": int(now_ts),
+                "checked_at": int(now_ts),
+                "ttl_seconds": int(HEALTH_TTL_SECONDS),
+                "gate": gate_info,
+                "edges": new_edges,
+            }
+            try:
+                _save_cache(data, lane_dir)
+            except Exception as exc:
+                result = summarize_cache(data, lane_dir=lane_dir, now=now_ts, gate=gate_info)
+                result.update(
+                    {
+                        "refreshed": False,
+                        "skipped": "",
+                        "error": f"cache write failed: {type(exc).__name__}: {exc}",
+                    }
+                )
+                return result
 
     result = summarize_cache(data, lane_dir=lane_dir, now=now_ts, gate=gate_info)
     result.update({"refreshed": True, "skipped": "", "error": ""})
@@ -629,25 +762,27 @@ def request_refresh(
         _REFRESH_ACTIVE.add(key)
 
     def _run() -> None:
-        result: dict
         try:
-            result = refresh_pool(lane_dir=lane_dir, force=force, timeout=timeout)
-        except Exception as exc:
-            result = summary(lane_dir=lane_dir)
-            result.update(
-                {
-                    "refreshed": False,
-                    "skipped": "",
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-            )
-        if callback is not None:
+            result: dict
             try:
-                callback(result)
-            except Exception:
-                pass
-        with _REFRESH_LOCK:
-            _REFRESH_ACTIVE.discard(key)
+                result = refresh_pool(lane_dir=lane_dir, force=force, timeout=timeout)
+            except Exception as exc:
+                result = summary(lane_dir=lane_dir)
+                result.update(
+                    {
+                        "refreshed": False,
+                        "skipped": "",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+            if callback is not None:
+                try:
+                    callback(result)
+                except Exception:
+                    pass
+        finally:
+            with _REFRESH_LOCK:
+                _REFRESH_ACTIVE.discard(key)
 
     threading.Thread(target=_run, daemon=True).start()
     return True
@@ -670,39 +805,43 @@ def _update_runtime(
     now_ts = float(time.time() if now is None else now)
     path = cache_path(lane_dir)
     with _CACHE_LOCK:
-        cache = load_cache(lane_dir)
-        edges = cache.setdefault("edges", {})
-        if not isinstance(edges, dict):
-            edges = {}
-            cache["edges"] = edges
-        entry = edges.get(addr)
-        if not isinstance(entry, dict):
-            if create_ok is None:
-                return False
-            entry = {
-                "addr": addr,
-                "ok": bool(create_ok),
-                "status": "",
-                "colo": "",
-                "egress": "",
-                "tcp_ms": None,
-                "tls_ms": None,
-                "error": "" if create_ok else "runtime dial failure",
-                "checked_at": 0,
-                "origins": ["runtime"],
-                "runtime": _new_runtime(),
-            }
-            edges[addr] = entry
-        runtime = _normalize_runtime(entry.get("runtime"))
-        entry["runtime"] = runtime
-        mutate(entry, runtime, now_ts)
-        cache.setdefault("version", 1)
-        cache["updated_at"] = int(now_ts)
         try:
-            _save_cache(cache, lane_dir)
+            with _cache_file_lock(lane_dir):
+                cache = load_cache(lane_dir)
+                edges = cache.setdefault("edges", {})
+                if not isinstance(edges, dict):
+                    edges = {}
+                    cache["edges"] = edges
+                entry = edges.get(addr)
+                if not isinstance(entry, dict):
+                    if create_ok is None:
+                        return False
+                    entry = {
+                        "addr": addr,
+                        "ok": bool(create_ok),
+                        "status": "",
+                        "colo": "",
+                        "egress": "",
+                        "tcp_ms": None,
+                        "tls_ms": None,
+                        "error": "" if create_ok else "runtime dial failure",
+                        "checked_at": 0,
+                        "origins": ["runtime"],
+                        "runtime": _new_runtime(),
+                    }
+                    edges[addr] = entry
+                runtime = _normalize_runtime(entry.get("runtime"))
+                entry["runtime"] = runtime
+                mutate(entry, runtime, now_ts)
+                cache.setdefault("version", 1)
+                cache["updated_at"] = int(now_ts)
+                try:
+                    _save_cache(cache, lane_dir)
+                except Exception:
+                    return False
+                return True
         except Exception:
             return False
-        return True
 
 
 def record_edge_ok(

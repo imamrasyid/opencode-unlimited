@@ -262,6 +262,102 @@ class DesktopBrandTests(unittest.TestCase):
         bundle = self.read_entry(("out", "renderer", "assets", "main-TEST.js")).decode()
         self.assertIn("Free allowance used up", bundle)
 
+    # -- persistent intents, locking and baseline safety -----------------
+
+    def test_apply_request_on_patched_archive_still_clears_after_close(self) -> None:
+        self.assertTrue(desktop_brand.apply_copy()[0])
+        before = self.asar.read_bytes()
+        with mock.patch.object(desktop_brand, "app_is_open", return_value=True):
+            ok, _message = desktop_brand.apply_copy()
+            self.assertFalse(ok)
+            status = desktop_brand.copy_status()
+            self.assertTrue(status["waiting"])
+            self.assertFalse(status["restore_waiting"])
+            self.assertEqual(desktop_brand.sync_copy(), "waiting")
+        self.assertEqual(desktop_brand.sync_copy(), "applied")
+        self.assertFalse(desktop_brand.copy_status()["waiting"])
+        self.assertFalse((self.state_dir / "wanted.flag").exists())
+        self.assertEqual(self.asar.read_bytes(), before)
+
+    def test_restore_while_open_is_finished_by_sync_after_close(self) -> None:
+        desktop_brand.apply_copy()
+        patched = self.asar.read_bytes()
+
+        with mock.patch.object(desktop_brand, "app_is_open", return_value=True):
+            ok, message = desktop_brand.restore_copy()
+            self.assertFalse(ok)
+            self.assertIn("is open", message)
+            status = desktop_brand.copy_status()
+            self.assertTrue(status["waiting"])
+            self.assertTrue(status["restore_waiting"])
+            self.assertEqual(desktop_brand.sync_copy(), "waiting")
+            self.assertEqual(self.asar.read_bytes(), patched)
+
+        self.assertEqual(desktop_brand.sync_copy(), "restored")
+        self.assertEqual(self.asar.read_bytes(), self.original)
+        status = desktop_brand.copy_status()
+        self.assertFalse(status["waiting"])
+        self.assertFalse(status["restore_waiting"])
+        self.assertFalse(desktop_brand._restore_intent_path().exists())
+        self.assertFalse((self.state_dir / "header.bin").exists())
+
+    def test_apply_and_restore_intents_replace_each_other(self) -> None:
+        desktop_brand.apply_copy()
+        with mock.patch.object(desktop_brand, "app_is_open", return_value=True):
+            desktop_brand.restore_copy()
+            self.assertTrue(desktop_brand._restore_intent_path().is_file())
+            desktop_brand.apply_copy()
+            self.assertFalse(desktop_brand._restore_intent_path().exists())
+            self.assertTrue((self.state_dir / "wanted.flag").is_file())
+
+            desktop_brand.restore_copy()
+            self.assertTrue(desktop_brand._restore_intent_path().is_file())
+            self.assertFalse((self.state_dir / "wanted.flag").exists())
+
+    def test_a_patched_archive_is_never_saved_as_the_restore_baseline(self) -> None:
+        with mock.patch.object(desktop_brand, "_is_patched", return_value=True):
+            ok, message = desktop_brand.apply_copy()
+
+        self.assertTrue(ok, message)
+        self.assertFalse((self.state_dir / "header.bin").exists())
+        self.assertFalse(desktop_brand.copy_status()["restorable"])
+        self.assertFalse((self.state_dir / "restore.flag").exists())
+
+    def test_restore_intent_is_dropped_when_the_baseline_is_gone(self) -> None:
+        desktop_brand.apply_copy()
+        (self.state_dir / "header.bin").unlink()
+        with mock.patch.object(desktop_brand, "app_is_open", return_value=True):
+            self.assertFalse(desktop_brand.restore_copy()[0])
+            self.assertTrue((self.state_dir / "restore.flag").is_file())
+
+        result = desktop_brand.sync_copy()
+
+        self.assertTrue(result.startswith("failed:"))
+        self.assertFalse((self.state_dir / "restore.flag").exists())
+        patched = self.read_entry(("out", "renderer", "assets", "main-TEST.js")).decode()
+        self.assertIn("Free allowance used up", patched)
+
+    def test_restore_intent_on_a_clean_archive_clears_itself(self) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "restore.flag").write_text("1", encoding="utf-8")
+
+        self.assertEqual(desktop_brand.sync_copy(), "restored")
+        self.assertEqual(self.asar.read_bytes(), self.original)
+        self.assertFalse((self.state_dir / "restore.flag").exists())
+
+    def test_patch_and_restore_use_a_lock_and_leave_no_temp_files(self) -> None:
+        desktop_brand.apply_copy()
+        resources = self.install / "resources"
+        self.assertEqual(sorted(p.name for p in resources.iterdir()), ["app.asar"])
+        self.assertTrue((self.state_dir / "brand.lock").is_file())
+
+        desktop_brand.restore_copy()
+        self.assertEqual(sorted(p.name for p in resources.iterdir()), ["app.asar"])
+
+        with mock.patch.object(desktop_brand, "_entry_bytes", side_effect=ValueError("probe")):
+            self.assertFalse(desktop_brand.apply_copy()[0])
+        self.assertEqual(sorted(p.name for p in resources.iterdir()), ["app.asar"])
+
 
 if __name__ == "__main__":
     unittest.main()

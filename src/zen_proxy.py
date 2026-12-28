@@ -69,6 +69,7 @@ RETRY_POLL_SECONDS = 0.5
 # can be minutes, so only a freshly written pause is trusted as "rotating now".
 ROTATION_FRESH_SECONDS = 120.0
 STATUS_LOCK = threading.Lock()
+_FALLBACK_LOCK = threading.Lock()
 _LAST_FALLBACK_NOTE = 0.0
 _RESET_LOCK = threading.Lock()
 _LAST_RESET_NOTE = 0.0
@@ -120,7 +121,11 @@ def _record_event(kind: str, detail: str, host: str = "", edge: str = "") -> Non
     try:
         with STATUS_LOCK:
             data = _read_proxy_status()
-            recent = [e for e in data.get("recent", []) if now - int(e.get("ts", 0)) <= 900]
+            recent = [
+                e
+                for e in data.get("recent", [])
+                if -1 <= now - int(e.get("ts", 0)) <= 900
+            ]
             recent.append(entry)
             data["recent"] = recent[-30:]
             data["last_event"] = entry
@@ -149,13 +154,15 @@ def _mark_fallback(host: str, reason: str) -> None:
     """Record that a request left through the normal network instead of WARP."""
     global _LAST_FALLBACK_NOTE
     now = time.monotonic()
-    if now - _LAST_FALLBACK_NOTE >= 30.0:
+    with _FALLBACK_LOCK:
+        if now - _LAST_FALLBACK_NOTE < 30.0:
+            return
         _LAST_FALLBACK_NOTE = now
-        try:
-            FALLBACK_FLAG.write_text(str(int(time.time())), encoding="utf-8")
-        except Exception:
-            pass
-        _record_event("fallback", reason, host)
+    try:
+        FALLBACK_FLAG.write_text(str(int(time.time())), encoding="utf-8")
+    except Exception:
+        pass
+    _record_event("fallback", reason, host)
 
 
 def _record_reset(host: str, detail: str) -> None:
@@ -224,7 +231,11 @@ def proxy_status() -> dict:
     with STATUS_LOCK:
         data = _read_proxy_status()
     now = time.time()
-    recent = [e for e in data.get("recent", []) if now - float(e.get("ts", 0)) <= 300]
+    recent = [
+        e
+        for e in data.get("recent", [])
+        if -1 <= now - float(e.get("ts", 0)) <= 300
+    ]
     data["recent"] = recent
     data["errors_5m"] = sum(
         1
@@ -431,6 +442,20 @@ class _WarpState:
             self._ts = 0.0
             self._v6 = None
 
+    def _ensure_pool_locked(self) -> None:
+        """Fill an empty pool if the scope changed after the proxy started.
+
+        An isolated-scope launch deliberately skips edge discovery, so a later
+        switch to TUN would otherwise have no edge to pin until restart.
+        """
+        if not self._pool:
+            try:
+                self._pool = list(edge_pool.bootstrap_pool(LANE_DIR))
+            except Exception:
+                self._pool = []
+        if not self._edge and self._pool:
+            self._edge = random.choice(self._pool)
+
     def get(self, wait_if_rotating: bool = True) -> tuple[str | None, str]:
         deadline = time.monotonic() + (18.0 if wait_if_rotating else 0.0)
         while True:
@@ -442,6 +467,7 @@ class _WarpState:
             with self._lock:
                 self._ts = time.monotonic()
                 self._v6 = v6
+                self._ensure_pool_locked()
                 if v6:
                     prefix = normalize_v6_64(v6)
                     if prefix and self._last_prefix and prefix != self._last_prefix:
@@ -771,24 +797,41 @@ def _active_warp_scope() -> str:
 
 def _open_hot_standby(clean_host: str, port: int) -> socket.socket | None:
     """Dial a warm standby route (Tor SOCKS5) when the primary WARP lane is rotating."""
+    if _strict_mode():
+        return None
     try:
         from tor_manager import get_active_tor_target, open_socks5_tunnel
 
         tor_target = get_active_tor_target()
-        if tor_target:
-            sock = open_socks5_tunnel(
-                clean_host,
-                port,
-                socks_host=tor_target[0],
-                socks_port=tor_target[1],
-                timeout=3.0,
-            )
-            _record_event("standby_failover", "routed via warm Tor standby", clean_host)
-            _mark_fallback()
-            return sock
+        if not tor_target:
+            return None
+        sock = open_socks5_tunnel(
+            clean_host,
+            port,
+            socks_host=tor_target[0],
+            socks_port=tor_target[1],
+            timeout=3.0,
+        )
+    except Exception:
+        return None
+    try:
+        _record_event("standby_failover", "routed via warm Tor standby", clean_host)
+        _mark_fallback(
+            clean_host,
+            "WARP route rotating; connection used the warm Tor standby",
+        )
     except Exception:
         pass
-    return None
+    return sock
+
+
+def _warp_health_gate_ok() -> bool:
+    """True when the TUN route passes the WARP health gate."""
+    try:
+        gate = edge_pool.health_gate()
+    except Exception:
+        return False
+    return isinstance(gate, dict) and bool(gate.get("ok"))
 
 
 def _open_warp_direct(
@@ -797,8 +840,7 @@ def _open_warp_direct(
     warp_state: _WarpState,
 ) -> socket.socket:
     scope = _active_warp_scope()
-
-    is_strict = os.environ.get("OUC_STRICT_PROXY") == "1" or (LANE_DIR / "strict_proxy.flag").is_file()
+    is_strict = _strict_mode()
     if not is_strict and (LANE_DIR.parent / "keeper.pause").is_file():
         standby = _open_hot_standby(clean_host, port)
         if standby is not None:
@@ -808,60 +850,67 @@ def _open_warp_direct(
         or clean_host.endswith(".opencode.ai")
         or clean_host.endswith(".opencode.com")
     )
+    fail_closed = "Cloudflare WARP tunnel unavailable (fail-closed strict mode)"
 
-    # 1. Isolated (App-Only) mode: tunnel via local WARP SOCKS5 proxy (port 40000)
+    # 1. Isolated (App-Only) mode: WARP's local SOCKS proxy carries every
+    #    host, not only OpenCode.
     if scope == "isolated":
         try:
             from tor_manager import open_socks5_tunnel
-            return open_socks5_tunnel(clean_host, port, socks_host="127.0.0.1", socks_port=40000, timeout=2.0)
-        except Exception:
-            pass
 
-    # 2. TUN mode: the route itself carries the traffic, so reach the pinned
-    #    edge without binding a local address. Binding a tunnel address that
-    #    WARP has just replaced fails with 10049 on every edge and stalls the
-    #    request for the whole repair window.
-    if is_opencode_host:
-        if scope != "isolated":
-            try:
-                sock, _ = _open_pinned_any(clean_host, port, warp_state, bind_local=False)
-                return sock
-            except Exception as exc:
-                _record_event("edge_fail", f"unbound route failed: {exc}", clean_host)
+            return open_socks5_tunnel(
+                clean_host, port, socks_host="127.0.0.1", socks_port=40000, timeout=3.0
+            )
+        except Exception as exc:
+            if is_strict:
+                raise ConnectionRefusedError(f"{fail_closed}: {exc}") from exc
 
-        # A scope that needs a hard pin still gets one, on a freshly read address.
+    # 2. TUN mode OpenCode hosts stay on the pinned edge pool. The route itself
+    #    owns the source address, so never bind a local address: a stale tunnel
+    #    address fails with 10049 and stalls the request for the repair window.
+    elif is_opencode_host:
         try:
-            sock, _ = _open_pinned_any(clean_host, port, warp_state)
+            sock, _ = _open_pinned_any(clean_host, port, warp_state, bind_local=False)
             return sock
         except Exception as exc:
-            _record_event("connect_fail", f"pinned route failed: {exc}", clean_host)
+            _record_event("edge_fail", f"unbound route failed: {exc}", clean_host)
+            if is_strict:
+                raise ConnectionRefusedError(fail_closed) from exc
+            try:
+                from tor_manager import open_socks5_tunnel
 
-        # Try local WARP SOCKS5 if TUN socket bind failed
-        try:
-            from tor_manager import open_socks5_tunnel
-            return open_socks5_tunnel(clean_host, port, socks_host="127.0.0.1", socks_port=40000, timeout=2.0)
-        except Exception:
-            pass
+                return open_socks5_tunnel(
+                    clean_host, port, socks_host="127.0.0.1", socks_port=40000, timeout=2.0
+                )
+            except Exception:
+                pass
 
-    local_v6, _ = warp_state.get(wait_if_rotating=False)
-    if local_v6:
-        try:
-            infos = socket.getaddrinfo(clean_host, port, socket.AF_INET6, socket.SOCK_STREAM)
-            if infos:
-                return _open_pinned_v6(infos[0][4][0], port, local_v6)
-        except Exception:
-            pass
+    # 3. Non-OpenCode TUN hosts (including IPv4-only destinations) ride the
+    #    TUN route itself only while the WARP health gate is healthy. Strict
+    #    mode fails closed instead of silently leaving the tunnel.
+    else:
+        healthy = _warp_health_gate_ok()
+        if healthy:
+            try:
+                sock = socket.create_connection((clean_host, port), timeout=8.0)
+                sock.settimeout(None)
+                return sock
+            except OSError as exc:
+                _record_event("connect_fail", f"TUN route failed: {exc}", clean_host)
+                if is_strict:
+                    raise ConnectionRefusedError(f"{fail_closed}: {exc}") from exc
+        elif is_strict:
+            raise ConnectionRefusedError(fail_closed)
 
-    # 3. Strict fail-closed privacy mode never silently uses Tor or a
+    # 4. Strict fail-closed privacy mode never silently uses Tor or a
     #    different route; the caller performs a repair attempt and retries.
     if is_strict:
-        raise ConnectionRefusedError(
-            "Cloudflare WARP tunnel unavailable (fail-closed strict mode)"
-        )
+        raise ConnectionRefusedError(fail_closed)
 
-    # 4. Resilient failover: if WARP is down, try an active Tor client.
+    # 5. Resilient failover: if WARP is down, try an active Tor client.
     try:
         from tor_manager import get_active_tor_target, open_socks5_tunnel
+
         tor_target = get_active_tor_target()
         if tor_target:
             sock = open_socks5_tunnel(
@@ -871,13 +920,15 @@ def _open_warp_direct(
                 socks_port=tor_target[1],
                 timeout=6.0,
             )
-            if is_opencode_host:
-                _mark_fallback(clean_host, "WARP route unavailable; OpenCode used the Tor fallback")
+            _mark_fallback(
+                clean_host,
+                "WARP route unavailable; connection used the Tor fallback",
+            )
             return sock
     except Exception:
         pass
 
-    # 5. Direct fallback keeps OpenCode usable when the tunnel drops.
+    # 6. Direct fallback keeps the lane usable when the tunnel drops.
     if is_opencode_host:
         try:
             _, pinned_edge = warp_state.get(wait_if_rotating=False)
@@ -890,15 +941,15 @@ def _open_warp_direct(
         except Exception:
             pass
 
-    # Direct standard dual-stack connection (IPv4/IPv6). This silently leaves
-    # the WARP IPv6 route, so record it instead of changing the route unseen.
-    if is_opencode_host:
-        _mark_fallback(
-            clean_host,
-            f"pinned IPv6 edge unavailable; OpenCode used the fallback route ({scope})",
-        )
+    # Direct standard dual-stack connection (IPv4/IPv6). This leaves the WARP
+    # IPv6 route, so record it for the guard and dashboard instead of changing
+    # the route unseen.
     sock = socket.create_connection((clean_host, port), timeout=8.0)
     sock.settimeout(None)
+    _mark_fallback(
+        clean_host,
+        f"WARP route unavailable; connection used the fallback route ({scope})",
+    )
     return sock
 
 
@@ -948,22 +999,8 @@ def _repair_warp_tunnel(warp_state: _WarpState) -> bool:
     mode = str(cfg.get("mode", "warp"))
     if mode not in ("warp", "clean"):
         return False
-    scope = str(cfg.get("warp_scope", "tun"))
-    if scope == "isolated":
-        try:
-            with socket.create_connection(("127.0.0.1", 40000), timeout=0.6):
-                return False
-        except OSError:
-            pass
-    elif get_warp_local_v6():
-        return False
-
-    with _REPAIR_LOCK:
-        if time.monotonic() - _LAST_REPAIR < _REPAIR_INTERVAL:
-            return False
-        _LAST_REPAIR = time.monotonic()
-
-    _record_event("repair", f"reconnecting WARP tunnel ({mode}/{scope})")
+    default_scope = "tun" if sys.platform == "win32" else "isolated"
+    scope = str(cfg.get("warp_scope") or default_scope)
     try:
         from ouc_common import (
             ensure_warp_mode,
@@ -972,11 +1009,36 @@ def _repair_warp_tunnel(warp_state: _WarpState) -> bool:
             repair_warp_registration,
             run_warp,
             warp_registration_healthy,
+            warp_status,
         )
-
-        warp_bin = find_warp_cli()
-        if not warp_bin:
+    except Exception:
+        return False
+    warp_bin = find_warp_cli()
+    if not warp_bin:
+        return False
+    if scope == "isolated":
+        try:
+            with socket.create_connection(("127.0.0.1", 40000), timeout=0.6):
+                return False
+        except OSError:
+            pass
+    else:
+        try:
+            connected, _mode, _raw = warp_status(warp_bin=warp_bin)
+        except Exception:
+            connected = False
+        # A lingering adapter address is not proof of a live tunnel: only skip
+        # the reconnect when WARP itself reports connected as well.
+        if connected and get_warp_local_v6():
             return False
+
+    with _REPAIR_LOCK:
+        if time.monotonic() - _LAST_REPAIR < _REPAIR_INTERVAL:
+            return False
+        _LAST_REPAIR = time.monotonic()
+
+    _record_event("repair", f"reconnecting WARP tunnel ({mode}/{scope})")
+    try:
         if not warp_registration_healthy(warp_bin):
             if not repair_warp_registration(warp_bin, 2):
                 return False
@@ -1046,7 +1108,8 @@ def _rotation_in_progress() -> bool:
         age = time.time() - PAUSE_FILE.stat().st_mtime
     except OSError:
         return False
-    return age <= ROTATION_FRESH_SECONDS
+    # A future timestamp must not keep every request holding for 30 seconds.
+    return -1.0 <= age <= ROTATION_FRESH_SECONDS
 
 
 def _connect_upstream(
@@ -1063,7 +1126,8 @@ def _connect_upstream(
     """
     deadline = time.monotonic() + ROTATION_HOLD_SECONDS
     repair_deadline = time.monotonic() + RETRY_BUDGET_SECONDS
-    repaired = False
+    repair_tried = False
+    repair_ok = False
     held = False
     attempts = 0
 
@@ -1079,20 +1143,26 @@ def _connect_upstream(
         try:
             sock = _open_upstream(host, port, warp_state)
         except Exception as exc:
-            if _rotation_in_progress() and time.monotonic() < deadline:
-                hold()
-                time.sleep(ROTATION_POLL_SECONDS)
-                continue
-            if not repaired and _active_tunnels() == 0:
-                repaired = True
-                if _repair_warp_tunnel(warp_state):
+            if _rotation_in_progress():
+                if time.monotonic() < deadline:
+                    hold()
+                    time.sleep(ROTATION_POLL_SECONDS)
+                    continue
+                # The guard's rotation is still running; a repair here would
+                # reconnect WARP underneath it and race the guard.
+                _record_event("connect_fail", f"{type(exc).__name__}: {exc}", host)
+                raise
+            if not repair_tried and _active_tunnels() == 0:
+                repair_tried = True
+                repair_ok = _repair_warp_tunnel(warp_state)
+                if repair_ok:
                     hold()
                     continue
-            # WARP publishes its new tunnel address a moment after the
-            # reconnect returns, so a single failed dial here is usually a
-            # route that is about to work. Retry inside the budget instead of
-            # handing the client a 502 it will show as an outage.
-            if repaired and time.monotonic() < repair_deadline:
+            # WARP publishes its new tunnel address a moment after a successful
+            # reconnect returns, so retry inside the budget after a repair that
+            # actually ran. A failed or inapplicable repair fails fast instead
+            # of stalling every request for the whole budget.
+            if repair_ok and time.monotonic() < repair_deadline:
                 hold()
                 time.sleep(RETRY_POLL_SECONDS)
                 continue
@@ -1345,10 +1415,11 @@ def start_proxy_server(port: int = 0) -> tuple[_ThreadedTCPServer, int, str]:
                 pass
 
     threading.Thread(target=_watch_controls, daemon=True).start()
-    if _active_warp_scope() != "isolated":
-        threading.Thread(
-            target=_edge_refresh_loop, args=(warp_state,), daemon=True
-        ).start()
+    # Always start the refresh loop: it sleeps while the scope is isolated, so
+    # switching the route to TUN at runtime still adopts validated edges.
+    threading.Thread(
+        target=_edge_refresh_loop, args=(warp_state,), daemon=True
+    ).start()
     return srv, actual_port, chosen_edge
 
 

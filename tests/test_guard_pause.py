@@ -477,14 +477,82 @@ class GuardGateTests(unittest.TestCase):
         import auto_resume
 
         with mock.patch.object(auto_resume, "is_auto_resume_enabled", return_value=False), \
-                mock.patch.object(auto_resume, "clear_opencode_free_limit", return_value=0), \
+                mock.patch.object(auto_resume, "clear_opencode_free_limit", return_value=2) as clear, \
                 mock.patch.object(auto_resume, "resume_active_session") as resume:
             zen_guard._dispatch_auto_resume(state)
 
+        clear.assert_not_called()
         resume.assert_not_called()
+        self.assertEqual(state["pending"], {"ses_a": self.now - 60})
+        self.assertEqual(state["resumed"], {})
         self.assertIn(
             "resume is turned off", self.log_file.read_text(encoding="utf-8")
         )
+
+    def test_future_status_timestamp_does_not_count_as_a_live_tunnel(self) -> None:
+        stamp = time.time() - zen_guard.QUIET_SECONDS - 30
+        import os
+
+        os.utime(self.opencode_log, (stamp, stamp))
+        (self.lane / "proxy_status.json").write_text(
+            json.dumps({"active_tunnels": 1, "active_tunnels_ts": int(time.time()) + 3600}),
+            encoding="utf-8",
+        )
+        self.assertFalse(zen_guard._work_is_live())
+
+    def test_future_log_timestamp_does_not_count_as_live(self) -> None:
+        stamp = time.time() + 3600
+        import os
+
+        os.utime(self.opencode_log, (stamp, stamp))
+        self.assertFalse(zen_guard._work_is_live())
+
+    def test_old_wall_generation_cannot_swallow_a_new_wall_in_the_same_second(self) -> None:
+        state = dict(zen_guard._default_state())
+        state["wall_generation"] = 2
+        state["handled_wall_generation"] = 2
+        self.assertTrue(zen_guard._wall_already_handled(state))
+
+        state["wall_generation"] = 3
+        self.assertFalse(zen_guard._wall_already_handled(state))
+
+    def test_corrupt_state_restarts_at_the_current_log_end(self) -> None:
+        self.opencode_log.write_text(
+            "FreeUsageLimitError status=429\n", encoding="utf-8"
+        )
+        self.state_file.write_text("{not valid json", encoding="utf-8")
+
+        state = zen_guard._load_state()
+
+        self.assertEqual(state["offset"], self.opencode_log.stat().st_size)
+        wall, sessions = zen_guard._read_new_log_bytes(state)
+        self.assertFalse(wall)
+        self.assertEqual(sessions, [])
+        self.assertIn("state was unreadable", self.log_file.read_text(encoding="utf-8"))
+
+    def test_log_wall_updates_generation_and_last_free_wall_for_any_marker(self) -> None:
+        state = self.write_state(offset=0)
+        self.opencode_log.write_text(
+            "QuotaExceeded sessionID=ses_123\n", encoding="utf-8"
+        )
+
+        wall, sessions = zen_guard._read_new_log_bytes(state)
+
+        self.assertTrue(wall)
+        self.assertEqual(sessions, ["ses_123"])
+        self.assertEqual(state["wall_generation"], 1)
+        self.assertEqual(state["last_free_wall"], state["wall_seen"])
+
+    def test_generic_status_429_without_a_wall_marker_does_not_trigger(self) -> None:
+        state = self.write_state(offset=0)
+        self.opencode_log.write_text(
+            "upstream failure status=429\n", encoding="utf-8"
+        )
+
+        wall, sessions = zen_guard._read_new_log_bytes(state)
+
+        self.assertFalse(wall)
+        self.assertEqual(sessions, [])
 
     def test_a_failed_hop_holds_the_next_rotation_for_longer(self) -> None:
         state = dict(zen_guard._default_state())
@@ -543,23 +611,44 @@ class GuardGateTests(unittest.TestCase):
 
         self.assertEqual(zen_guard._sessions_stuck_on_wall(self.now), ["ses_stuck"])
 
-    def test_rescue_queues_the_chat_and_sends_continue(self) -> None:
-        state = self.write_state()
+    def test_rescue_queues_the_chat_for_the_next_rotation(self) -> None:
+        state = self.write_state(wall_generation=2, handled_wall_generation=2)
+        import auto_resume
 
-        with mock.patch.object(zen_guard, "_sessions_stuck_on_wall", return_value=["ses_stuck"]), \
+        with mock.patch.object(auto_resume, "is_auto_resume_enabled", return_value=True), \
+                mock.patch.object(zen_guard, "_sessions_stuck_on_wall", return_value=["ses_stuck"]), \
                 mock.patch.object(zen_guard, "_dispatch_auto_resume") as resume:
             queued = zen_guard._rescue_stuck_sessions(state, self.now)
 
         self.assertEqual(queued, 1)
-        resume.assert_called_once()
+        resume.assert_not_called()
         saved = self.read_state()
         self.assertEqual(saved["pending"], {"ses_stuck": self.now})
         self.assertTrue(saved["wall_pending"])
+        self.assertEqual(saved["wall_generation"], 3)
+
+    def test_disabled_rescue_does_not_touch_pending_or_state(self) -> None:
+        self.write_state(pending={"ses_old": self.now - 3600})
+        before = self.read_state()
+        state = self.read_state()
+        import auto_resume
+
+        with mock.patch.object(auto_resume, "is_auto_resume_enabled", return_value=False), \
+                mock.patch.object(zen_guard, "_sessions_stuck_on_wall") as stuck, \
+                mock.patch.object(zen_guard, "_dispatch_auto_resume") as resume:
+            self.assertEqual(zen_guard._rescue_stuck_sessions(state, self.now), 0)
+
+        stuck.assert_not_called()
+        resume.assert_not_called()
+        self.assertEqual(state["pending"], before["pending"])
+        self.assertEqual(self.read_state()["pending"], before["pending"])
 
     def test_a_chat_handled_a_moment_ago_is_not_rescued_again(self) -> None:
         state = self.write_state(resumed={"ses_stuck": self.now - 60})
+        import auto_resume
 
-        with mock.patch.object(zen_guard, "_sessions_stuck_on_wall", return_value=["ses_stuck"]), \
+        with mock.patch.object(auto_resume, "is_auto_resume_enabled", return_value=True), \
+                mock.patch.object(zen_guard, "_sessions_stuck_on_wall", return_value=["ses_stuck"]), \
                 mock.patch.object(zen_guard, "_dispatch_auto_resume") as resume:
             self.assertEqual(zen_guard._rescue_stuck_sessions(state, self.now), 0)
 

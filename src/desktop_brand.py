@@ -28,14 +28,22 @@ How the archive is changed:
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import shutil
 import struct
+import tempfile
 import time
 from pathlib import Path
 
-from ouc_common import DEST_DIR, append_log, find_opencode_desktop
+from ouc_common import (
+    DEST_DIR,
+    append_log,
+    atomic_write_text,
+    file_lock,
+    find_opencode_desktop,
+)
 
 ASAR_RELATIVE = Path("resources") / "app.asar"
 INDEX_ENTRY = ("out", "renderer", "index.html")
@@ -348,6 +356,16 @@ def _is_patched(handle, start: int, header: dict) -> bool:
 # --------------------------------------------------------------------------- state
 
 
+def _lock_path() -> Path:
+    return STATE_DIR / "brand.lock"
+
+
+def _restore_intent_path() -> Path:
+    # Derived from STATE_DIR at call time so tests and alternate data roots
+    # never touch the real install directory.
+    return STATE_DIR / "restore.flag"
+
+
 def _load_state() -> dict:
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
@@ -358,14 +376,13 @@ def _load_state() -> dict:
 
 def _save_state(state: dict) -> None:
     try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(json.dumps(state, indent=1), encoding="utf-8")
+        atomic_write_text(STATE_FILE, json.dumps(state, indent=1), encoding="utf-8")
     except OSError as exc:
         _note(f"could not save state: {exc}")
 
 
 def _clear_state() -> None:
-    for path in (STATE_FILE, HEADER_COPY, INTENT_FILE):
+    for path in (STATE_FILE, HEADER_COPY, INTENT_FILE, _restore_intent_path()):
         try:
             path.unlink(missing_ok=True)
         except OSError:
@@ -375,8 +392,7 @@ def _clear_state() -> None:
 def _mark_wanted() -> None:
     """Remember that the copy was asked for, so a closed app gets it without asking twice."""
     try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        INTENT_FILE.write_text(str(int(time.time())), encoding="utf-8")
+        atomic_write_text(INTENT_FILE, str(int(time.time())), encoding="utf-8")
     except OSError as exc:
         _note(f"could not record the request: {exc}")
 
@@ -386,6 +402,97 @@ def _clear_wanted() -> None:
         INTENT_FILE.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def _mark_restore_wanted() -> None:
+    """Remember that a restore was asked for while the app was holding the archive."""
+    try:
+        atomic_write_text(
+            _restore_intent_path(), str(int(time.time())), encoding="utf-8"
+        )
+    except OSError as exc:
+        _note(f"could not record the restore request: {exc}")
+
+
+def _clear_restore_wanted() -> None:
+    try:
+        _restore_intent_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp = Path(tmp_name)
+    try:
+        try:
+            fh = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _new_temp_beside(target: Path, tag: str) -> Path:
+    """Create a unique temp path next to the archive for an atomic swap."""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.{tag}-", suffix=".tmp", dir=str(target.parent)
+    )
+    os.close(fd)
+    return Path(tmp_name)
+
+
+def _parse_header_prelude(prelude: bytes) -> tuple[dict, int] | None:
+    try:
+        header, start = _archive_header(io.BytesIO(prelude))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if start != len(prelude):
+        return None
+    return header, start
+
+
+def _load_baseline() -> tuple[bytes, dict, int] | None:
+    """Return the saved original prelude only when it parses as a complete header."""
+    try:
+        prelude = HEADER_COPY.read_bytes()
+    except OSError:
+        return None
+    parsed = _parse_header_prelude(prelude)
+    if parsed is None:
+        return None
+    header, start = parsed
+    return prelude, header, start
+
+
+def _header_data_bytes(header: dict) -> int:
+    end = 0
+    for _path, meta in _list_files(header):
+        if meta.get("unpacked"):
+            continue
+        try:
+            candidate = int(meta.get("offset", 0) or 0) + int(meta.get("size", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        end = max(end, candidate)
+    return end
 
 
 # --------------------------------------------------------------------------- public verbs
@@ -410,8 +517,9 @@ def copy_status() -> dict:
         "running": app_is_open(),
         "archive": str(asar),
         "archive_bytes": 0,
-        "restorable": HEADER_COPY.is_file(),
-        "waiting": INTENT_FILE.is_file(),
+        "restorable": _load_baseline() is not None,
+        "waiting": INTENT_FILE.is_file() or _restore_intent_path().is_file(),
+        "restore_waiting": _restore_intent_path().is_file(),
         "integrity": asar_integrity_enabled(install / "OpenCode.exe"),
         "labels": [],
     }
@@ -426,6 +534,14 @@ def copy_status() -> dict:
             changes, labels = _patched(handle, start, header)
             out["supported"] = out["patched"] or bool(changes)
             out["labels"] = labels
+            baseline = _load_baseline()
+            data_bytes = out["archive_bytes"] - start
+            out["restorable"] = bool(
+                baseline
+                and data_bytes >= 0
+                and _header_data_bytes(baseline[1]) <= data_bytes
+                and not _is_patched(handle, start, baseline[1])
+            )
     except (OSError, ValueError, KeyError) as exc:
         out["reason"] = f"unreadable: {exc}"
         return out
@@ -440,18 +556,28 @@ def copy_status() -> dict:
 
 def apply_copy() -> tuple[bool, str]:
     """Rewrite the free-tier copy and the app name. Safe to call repeatedly."""
+    try:
+        with file_lock(_lock_path()):
+            return _apply_copy_locked()
+    except OSError as exc:
+        _note(f"patch failed, the app was left as it was: {exc}")
+        return False, f"Could not change OpenCode Desktop ({exc}); it was left as it was."
+
+
+def _apply_copy_locked() -> tuple[bool, str]:
     install = install_dir()
     if install is None:
         return False, "OpenCode Desktop is not installed."
     if app_is_open():
         _mark_wanted()
+        _clear_restore_wanted()
         return False, "OpenCode Desktop is open; it will be done the next time it is closed."
     exe = install / "OpenCode.exe"
     if asar_integrity_enabled(exe) is not False:
         return False, "This build checks its own files, so it is left alone."
 
     asar = install / ASAR_RELATIVE
-    temp = asar.with_name("app.asar.ouc-new")
+    temp: Path | None = None
     state = _load_state()
     try:
         with asar.open("rb") as handle:
@@ -460,25 +586,36 @@ def apply_copy() -> tuple[bool, str]:
             changes, labels = _patched(handle, start, header)
             if not changes:
                 if already:
+                    _clear_wanted()
+                    _clear_restore_wanted()
                     return True, "The app already shows this."
                 return False, "This build does not carry the copy to replace."
             archive_bytes = asar.stat().st_size
             data_bytes = archive_bytes - start
-            # The header of an untouched install is what `restore` puts back. A
-            # patched archive never overwrites it with its own header.
-            if not already or not HEADER_COPY.is_file():
+            # The header of an untouched install is what `restore` puts back.
+            # A patched archive must never be saved as a baseline, otherwise a
+            # restore would put the patched prelude back instead of the original.
+            if not already:
                 handle.seek(0)
                 prelude = handle.read(start)
                 if len(prelude) != start:
                     raise ValueError("the header could not be read in full")
-                STATE_DIR.mkdir(parents=True, exist_ok=True)
-                HEADER_COPY.write_bytes(prelude)
+                if _header_data_bytes(header) > data_bytes:
+                    raise ValueError("the header points past the data section")
+                _write_bytes_atomic(HEADER_COPY, prelude)
                 state = {
                     "asar": str(asar),
                     "exe": str(exe),
                     "brand": BRAND_NAME,
                     "data_bytes": data_bytes,
                     "baseline_bytes": archive_bytes,
+                    "labels": [],
+                }
+            elif not state:
+                state = {
+                    "asar": str(asar),
+                    "exe": str(exe),
+                    "brand": BRAND_NAME,
                     "labels": [],
                 }
 
@@ -494,6 +631,7 @@ def apply_copy() -> tuple[bool, str]:
             cursor += len(data)
         added = cursor - (archive_bytes - start)
 
+        temp = _new_temp_beside(asar, "new")
         with asar.open("rb") as source, temp.open("wb") as target:
             target.write(_archive_prelude(header))
             source.seek(start)
@@ -522,8 +660,12 @@ def apply_copy() -> tuple[bool, str]:
 
         if app_is_open():
             temp.unlink(missing_ok=True)
+            temp = None
+            _mark_wanted()
+            _clear_restore_wanted()
             return False, "OpenCode Desktop was opened; trying again later."
         os.replace(temp, asar)
+        temp = None
 
         final = asar.stat()
         state.update(
@@ -536,19 +678,29 @@ def apply_copy() -> tuple[bool, str]:
         )
         _save_state(state)
         _clear_wanted()
+        _clear_restore_wanted()
         _note(f"patched {asar}: {', '.join(sorted(set(labels)))}")
         return True, "Done: OpenCode Desktop shows this the next time it opens."
     except (OSError, ValueError, KeyError) as exc:
-        try:
-            temp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
         _note(f"patch failed, the app was left as it was: {exc}")
         return False, f"Could not change OpenCode Desktop ({exc}); it was left as it was."
 
 
 def restore_copy() -> tuple[bool, str]:
     """Put the archive back exactly as the install shipped it."""
+    try:
+        with file_lock(_lock_path()):
+            return _restore_copy_locked()
+    except OSError as exc:
+        return False, f"Could not put the archive back ({exc})."
+
+
+def _restore_copy_locked() -> tuple[bool, str]:
     install = install_dir()
     if install is None:
         return True, "OpenCode Desktop is not installed."
@@ -563,15 +715,31 @@ def restore_copy() -> tuple[bool, str]:
         _clear_state()
         return True, "OpenCode is already as it was."
     if app_is_open():
+        _mark_restore_wanted()
+        _clear_wanted()
         return False, "OpenCode Desktop is open; it will be put back the next time it is closed."
     state = _load_state()
-    if not HEADER_COPY.is_file() or not state:
+    baseline = _load_baseline()
+    if baseline is None or not state:
+        _clear_restore_wanted()
+        return False, "The original header was not kept, so a byte-exact restore is not possible."
+    prelude, base_header, base_start = baseline
+    try:
+        data_bytes = int(state["data_bytes"])
+    except (KeyError, TypeError, ValueError):
+        _clear_restore_wanted()
+        return False, "The original details were not kept, so a byte-exact restore is not possible."
+    if (
+        data_bytes < 0
+        or base_start != len(prelude)
+        or _header_data_bytes(base_header) > data_bytes
+    ):
+        _clear_restore_wanted()
         return False, "The original header was not kept, so a byte-exact restore is not possible."
 
-    temp = asar.with_name("app.asar.ouc-restore")
+    temp: Path | None = None
     try:
-        prelude = HEADER_COPY.read_bytes()
-        data_bytes = int(state["data_bytes"])
+        temp = _new_temp_beside(asar, "restore")
         with asar.open("rb") as source, temp.open("wb") as target:
             target.write(prelude)
             source.seek(start)
@@ -581,16 +749,23 @@ def restore_copy() -> tuple[bool, str]:
         if temp.stat().st_size != len(prelude) + data_bytes:
             raise ValueError("the rebuilt archive is the wrong size")
         with temp.open("rb") as check:
-            _archive_header(check)
+            check_header, check_start = _archive_header(check)
+            if check_start != len(prelude) or check_header != base_header:
+                raise ValueError("the rebuilt header did not read back")
         if app_is_open():
             temp.unlink(missing_ok=True)
+            temp = None
+            _mark_restore_wanted()
+            _clear_wanted()
             return False, "OpenCode Desktop was opened; trying again later."
         os.replace(temp, asar)
+        temp = None
     except (OSError, ValueError, KeyError) as exc:
-        try:
-            temp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
         return False, f"Could not put the archive back ({exc})."
     _clear_state()
     _note(f"restored {asar}")
@@ -602,15 +777,37 @@ def sync_copy() -> str:
 
     Runs from the background service, so it is also the thing that finishes a
     request that was made while OpenCode was open: the request is remembered and
-    the patch lands on the first tick after the app closes.
+    the patch (or restore) lands on the first tick after the app closes.
     """
+    if not (
+        INTENT_FILE.is_file()
+        or _restore_intent_path().is_file()
+        or _load_state()
+    ):
+        return "off"
+    try:
+        with file_lock(_lock_path()):
+            return _sync_copy_locked()
+    except OSError as exc:
+        return f"failed: {exc}"
+
+
+def _sync_copy_locked() -> str:
+    restore_wanted = _restore_intent_path().is_file()
     state = _load_state()
     wanted = INTENT_FILE.is_file()
-    if not state and not wanted:
+    if not restore_wanted and not state and not wanted:
         return "off"
     install = install_dir()
     if install is None:
         return "gone"
+    if restore_wanted:
+        if app_is_open():
+            return "waiting"
+        ok, message = restore_copy()
+        if ok:
+            return "restored"
+        return f"failed: {message}"
     asar = install / ASAR_RELATIVE
     try:
         stat = asar.stat()
@@ -618,6 +815,7 @@ def sync_copy() -> str:
         return "gone"
     if (
         state
+        and not wanted
         and stat.st_size == int(state.get("archive_bytes", 0) or 0)
         and stat.st_mtime_ns == int(state.get("archive_mtime_ns", 0) or 0)
     ):

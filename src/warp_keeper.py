@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import sys
 import threading
 import time
+from pathlib import Path
 
 from ouc_common import (
     KEEPER_LOG_FILE,
@@ -41,6 +43,7 @@ AUTO_TOR_PROBE_SECONDS = 240.0
 # A mode change that did not stick must not be retried on every tick: each try
 # can reconnect the tunnel. Wait this long before touching the mode again.
 MODE_DRIFT_RETRY_SECONDS = 300.0
+DESKTOP_BRAND_SYNC_SECONDS = 900.0
 HEARTBEAT_FILE = KEEPER_LOG_FILE.parent / "heartbeat.txt"
 _PROXY_LOCK = threading.Lock()
 _last_repair = 0.0
@@ -291,19 +294,55 @@ def _start_relay(quiet: bool = False) -> object | None:
             return None
 
 
-def _desktop_brand_once(state: dict) -> dict:
+def _desktop_brand_pending(desktop_brand) -> bool:
+    """Cheap change detector: pending intent or an archive that no longer matches state."""
+    try:
+        if desktop_brand.INTENT_FILE.is_file() or desktop_brand._restore_intent_path().is_file():
+            return True
+    except Exception:
+        pass
+    try:
+        if not desktop_brand.STATE_FILE.is_file():
+            return False
+        data = json.loads(desktop_brand.STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+        asar = data.get("asar")
+        expected_size = int(data.get("archive_bytes", 0) or 0)
+        expected_mtime = int(data.get("archive_mtime_ns", 0) or 0)
+        if asar and expected_size and expected_mtime:
+            st = Path(str(asar)).stat()
+            return st.st_size != expected_size or st.st_mtime_ns != expected_mtime
+    except Exception:
+        pass
+    return False
+
+
+def _desktop_brand_once(state: dict, now: float | None = None) -> dict:
     """Keep the desktop copy patch in place after an app update.
 
-    One ``stat`` when the archive has not moved, which is every tick on a normal
-    day. The result is logged when it changes rather than every tick, so the
-    keeper log still reads like a history instead of a pulse.
+    Resolving the install and checking the archive is too much work for every
+    45 s tick, so it runs on startup, then every ``DESKTOP_BRAND_SYNC_SECONDS``,
+    or immediately when an apply/restore intent is waiting or the stored archive
+    stamp no longer matches the file on disk. The result is logged when it
+    changes rather than every tick, so the keeper log still reads like a history
+    instead of a pulse.
     """
+    current = time.monotonic() if now is None else now
     try:
         import desktop_brand
-
-        result = desktop_brand.sync_copy()
     except Exception as exc:
         result = f"error: {exc}"
+    else:
+        last = state.get("desktop_brand_at")
+        due = last is None or current - float(last) >= DESKTOP_BRAND_SYNC_SECONDS
+        if not due and not _desktop_brand_pending(desktop_brand):
+            return state
+        try:
+            result = desktop_brand.sync_copy()
+        except Exception as exc:
+            result = f"error: {exc}"
+        state["desktop_brand_at"] = current
     if result != state.get("desktop_brand"):
         state["desktop_brand"] = result
         if result not in ("ok", "off"):

@@ -1,17 +1,21 @@
-"""Optional Windows Defender Firewall kill-switch rules for opencode-cli."""
+"""Optional Windows Defender Firewall kill-switch rules for OpenCode binaries."""
 
 from __future__ import annotations
 
+import os
 import sys
 
 from ouc_common import (
     FW_RULE_PREFIX,
     find_opencode_cli,
+    find_opencode_desktop,
     is_admin,
     run_hidden,
 )
 
 CLI_RULE_NAME = f"{FW_RULE_PREFIX}CLI"
+DESKTOP_RULE_NAME = f"{FW_RULE_PREFIX}DESKTOP"
+RULE_NAMES = (CLI_RULE_NAME, DESKTOP_RULE_NAME)
 _PUBLIC_RANGES = (
     "0.0.0.0-9.255.255.255,"
     "11.0.0.0-126.255.255.255,"
@@ -22,60 +26,109 @@ _PUBLIC_RANGES = (
 )
 
 
-def is_killswitch_installed() -> bool:
-    """Return True if the OUC_LEAKGUARD_CLI firewall rule exists."""
+def _rule_exists(rule_name: str) -> bool:
     try:
         res = run_hidden(
-            ["netsh", "advfirewall", "firewall", "show", "rule", f"name={CLI_RULE_NAME}"],
+            ["netsh", "advfirewall", "firewall", "show", "rule", f"name={rule_name}"],
             timeout=6.0,
         )
-        return res.returncode == 0 and CLI_RULE_NAME in res.stdout
+        return res.returncode == 0 and rule_name in (res.stdout or "")
     except Exception:
         return False
 
 
+def is_killswitch_installed() -> bool:
+    """Return True if any Switchback leak-guard firewall rule exists."""
+    return any(_rule_exists(name) for name in RULE_NAMES)
+
+
+def _target_binaries() -> list[tuple[str, str]]:
+    targets: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    cli = find_opencode_cli()
+    if cli and cli.lower().endswith(".exe"):
+        key = os.path.normcase(cli)
+        seen.add(key)
+        targets.append((CLI_RULE_NAME, cli))
+    desktop = find_opencode_desktop()
+    if desktop and desktop.lower().endswith(".exe"):
+        key = os.path.normcase(desktop)
+        if key not in seen:
+            seen.add(key)
+            targets.append((DESKTOP_RULE_NAME, desktop))
+    return targets
+
+
 def install_killswitch() -> tuple[bool, str]:
-    """Install outbound non-loopback/non-LAN block rule for opencode-cli.exe."""
+    """Install outbound non-loopback/non-LAN block rules for OpenCode binaries."""
     if not is_admin():
         return False, "administrator privileges required for firewall kill-switch"
 
-    cli = find_opencode_cli()
-    if not cli or not cli.lower().endswith(".exe"):
-        return False, "opencode-cli.exe not found (skipping program firewall rule)"
+    targets = _target_binaries()
+    if not targets:
+        return False, "OpenCode CLI/Desktop .exe not found (skipping program firewall rules)"
 
-    remove_killswitch()
-    res = run_hidden(
-        [
+    removed, remove_msg = remove_killswitch()
+    if not removed:
+        return False, f"could not clear existing firewall rules: {remove_msg}"
+
+    installed: list[str] = []
+    for rule_name, binary in targets:
+        command = [
             "netsh",
             "advfirewall",
             "firewall",
             "add",
             "rule",
-            f"name={CLI_RULE_NAME}",
+            f"name={rule_name}",
             "dir=out",
             "action=block",
-            f"program={cli}",
+            f"program={binary}",
             f"remoteip={_PUBLIC_RANGES}",
             "profile=any",
             "enable=yes",
-            "description=Switchback: force opencode-cli through localhost zen-proxy/WARP",
-        ],
-        timeout=10.0,
-    )
-    if res.returncode == 0:
-        return True, f"installed rule {CLI_RULE_NAME} for {cli}"
-    return False, (res.stderr or res.stdout).strip() or "netsh failed"
+            "description=Switchback: force OpenCode traffic through localhost zen-proxy/WARP",
+        ]
+        try:
+            res = run_hidden(command, timeout=10.0)
+        except Exception as exc:
+            remove_killswitch()
+            return False, f"failed to install {rule_name}: {exc}"
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip() or "netsh failed"
+            remove_killswitch()
+            return False, f"failed to install {rule_name}: {detail}"
+        installed.append(f"{rule_name} for {binary}")
+    return True, "installed " + ", ".join(installed)
 
 
 def remove_killswitch() -> tuple[bool, str]:
-    """Remove any OUC_LEAKGUARD firewall rules."""
+    """Remove Switchback leak-guard firewall rules and verify the result."""
     if not is_admin():
         return False, "administrator privileges required to remove firewall rules"
-    run_hidden(
-        ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={CLI_RULE_NAME}"],
-        timeout=8.0,
-    )
-    return True, f"removed rule {CLI_RULE_NAME}"
+    removed: list[str] = []
+    failures: list[str] = []
+    for rule_name in RULE_NAMES:
+        if not _rule_exists(rule_name):
+            continue
+        try:
+            res = run_hidden(
+                ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rule_name}"],
+                timeout=8.0,
+            )
+        except Exception as exc:
+            failures.append(f"{rule_name}: {exc}")
+            continue
+        if res.returncode != 0 and _rule_exists(rule_name):
+            detail = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
+            failures.append(f"{rule_name}: {detail}")
+            continue
+        removed.append(rule_name)
+    if failures:
+        return False, "failed to remove firewall rule(s): " + "; ".join(failures)
+    if removed:
+        return True, "removed rule(s) " + ", ".join(removed)
+    return True, "no firewall rules to remove"
 
 
 def main() -> int:

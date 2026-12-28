@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import datetime
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
@@ -53,9 +58,11 @@ from ouc_common import (
     acquire_single_instance_mutex,
     append_log,
     assign_process_to_job,
+    atomic_write_text,
     clean_child_env,
     create_kill_on_close_job,
     ensure_dirs,
+    file_lock,
     focus_existing_window,
     ensure_warp_mode,
     fetch_opencode_aaaa_pool,
@@ -73,6 +80,7 @@ from ouc_common import (
     keeper_pause_ctx,
     normalize_v6_64,
     opencode_command,
+    redact_proxy_credentials,
     repair_warp_registration,
     run_hidden,
     run_warp,
@@ -117,6 +125,15 @@ _SERVICE_ENV_KEYS = (
 # Written when the user stops the lane on purpose, so the app does not start it
 # again at the next launch. Cleared by any start.
 WORKERS_OFF_FILE = LANE_DIR / "workers_off.flag"
+
+
+def _guard_state_lock_path() -> Path:
+    state_file = Path(GUARD_STATE_FILE)
+    return state_file.with_name(state_file.name + ".lock")
+
+
+def _edge_override_lock_path() -> Path:
+    return Path(LANE_DIR) / "edge_override.txt.lock"
 # A real request through the local proxy is the only check that proves traffic
 # gets in and out; a listening port alone can hide a dead tunnel.
 PROBE_URL = "https://opencode.ai/"
@@ -138,6 +155,124 @@ AUTO_REPAIR_COOLDOWNS = {
     "hop": 300.0,
     "repair_warp": 900.0,
 }
+
+# Polling get_state() used to launch warp-cli, schtasks, netsh and process scans
+# every 2.5 s. Heavy probes now have short TTLs (force_egress=True bypasses them).
+WARP_STATUS_TTL = 6.0
+LOCAL_V6_TTL = 6.0
+EDGE_SUMMARY_TTL = 5.0
+SERVICE_WIRING_TTL = 5.0
+TASK_STATUS_TTL = 15.0
+BINARY_SCAN_TTL = 30.0
+FIREWALL_STATUS_TTL = 15.0
+DB_STATS_TTL = 5.0
+PATH_STATE_TTL = 15.0
+_PROBE_CACHE_INIT_LOCK = threading.Lock()
+
+API_TOKEN_META = "ouc-api-token"
+API_TOKEN_RE = re.compile(
+    r'<meta\s+name=["\']ouc-api-token["\'][^>]*>\s*', re.IGNORECASE
+)
+_MASKED_CREDENTIAL_MARKER = "***"
+
+
+def _inject_api_token(html: str, token: str) -> str:
+    """Embed the per-launch WebView2 bridge token in the local UI HTML."""
+    if not isinstance(token, str) or not token:
+        raise ValueError("API token must be a non-empty string")
+    cleaned = API_TOKEN_RE.sub("", html)
+    tag = f'<meta name="{API_TOKEN_META}" content="{token}">'
+    if "</head>" in cleaned:
+        return cleaned.replace("</head>", f"  {tag}\n</head>", 1)
+    return tag + cleaned
+
+
+class ApiTokenGuard:
+    """Require the per-launch token on every WebView2 js_api call.
+
+    pywebview exposes every public attribute of ``js_api`` to the page and its
+    WebView2 bridge does not check the caller origin. The bundled UI appends
+    the random token from its meta tag to every call; a page navigated away
+    from our HTML cannot read that token and is rejected before any method runs.
+    """
+
+    def __init__(self, api: object, token: str) -> None:
+        if not isinstance(token, str) or not token:
+            raise ValueError("API token must be a non-empty string")
+        self._api = api
+        self._expected_token = token
+        for name in dir(api):
+            if name.startswith("_"):
+                continue
+            try:
+                attr = getattr(api, name)
+            except Exception:
+                continue
+            if callable(attr):
+                setattr(self, name, self._wrap(name, attr))
+
+    def _wrap(self, name: str, func):
+        expected = self._expected_token
+
+        def guarded(*args):
+            if (
+                not args
+                or not isinstance(args[-1], str)
+                or not hmac.compare_digest(args[-1], expected)
+            ):
+                raise PermissionError(f"unauthorized UI API call: {name}")
+            return func(*args[:-1])
+
+        guarded.__name__ = name
+        return guarded
+
+
+def _redact_egress_config(cfg: dict) -> dict:
+    """Return a copy of an egress config safe to send back to the UI."""
+    out = dict(cfg)
+    if "custom_proxy" in out:
+        out["custom_proxy"] = redact_proxy_credentials(str(out["custom_proxy"]))
+    return out
+
+
+def _redact_nested(value):
+    if isinstance(value, str):
+        return redact_proxy_credentials(value)
+    if isinstance(value, dict):
+        return {k: _redact_nested(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_nested(v) for v in value]
+    return value
+
+
+def _resolve_custom_proxy_input(
+    value: str, current_proxy: str
+) -> tuple[bool, str, str]:
+    """Resolve a masked UI proxy field back to the stored credentials.
+
+    The dashboard only receives ``custom_proxy_display`` (``user:***@host``).
+    If the user saves that field unchanged we must keep the real password in
+    the config; if it was edited into a different masked value we reject it
+    instead of writing ``***`` over the real credential.
+    """
+    new_text = str(value or "").strip()
+    current_text = str(current_proxy or "").strip()
+    if not new_text:
+        return False, "", "Custom proxy address cannot be empty."
+    if _MASKED_CREDENTIAL_MARKER in new_text:
+        if (
+            current_text
+            and redact_proxy_credentials(new_text)
+            == redact_proxy_credentials(current_text)
+        ):
+            return True, current_text, ""
+        return (
+            False,
+            "",
+            "The proxy field shows a masked password. Re-enter the full proxy "
+            "address to change it.",
+        )
+    return True, new_text, ""
 
 
 def _enable_dark_titlebar() -> None:
@@ -233,6 +368,37 @@ def _edge_health_summary() -> dict:
         }
 
 
+_UNWIRE_ERROR_MARKERS = (
+    "client config could not",
+    "client config is not valid JSON",
+    "client config is not a JSON object",
+)
+
+
+def _unwire_client_provider(force: bool = False) -> tuple[bool, str]:
+    """Restore the client's original provider entry; returns (ok, detail).
+
+    Without ``force`` the patch is kept while something is still listening on
+    the relay port. An explicit disable or uninstall passes ``force=True`` so a
+    stale provider entry can never survive behind a half-open listener. A
+    malformed config is reported as a failure instead of being treated as
+    already restored.
+    """
+    if not force and _port_open(RELAY_PORT):
+        return True, "relay is still listening; provider kept"
+    try:
+        from zen_relay import unwire_client
+    except Exception as exc:
+        return False, f"provider restore unavailable: {exc}"
+    try:
+        message = str(unwire_client())
+    except Exception as exc:
+        return False, f"provider restore failed: {exc}"
+    if any(marker in message for marker in _UNWIRE_ERROR_MARKERS):
+        return False, message
+    return True, message
+
+
 def _restore_client_provider() -> bool:
     """Undo the relay's provider patch when nothing is listening to serve it.
 
@@ -243,13 +409,8 @@ def _restore_client_provider() -> bool:
     """
     if _port_open(RELAY_PORT):
         return False
-    try:
-        from zen_relay import unwire_client
-
-        unwire_client()
-        return True
-    except Exception:
-        return False
+    ok, _detail = _unwire_client_provider(force=True)
+    return ok
 
 
 def _heartbeat_age(path: Path) -> float | None:
@@ -356,7 +517,7 @@ def _recent_network_errors(lines: list[str], max_age: float = 600.0) -> list[str
             if text.startswith(marker):
                 text = text[len(marker):]
                 break
-        found.append(text[:260])
+        found.append(redact_proxy_credentials(text[:260]))
     return found[-3:]
 
 
@@ -391,23 +552,49 @@ def _find_pythonw() -> str | None:
     return None
 
 
+def _cmd_quote_path(value: Path | str) -> str:
+    """Quote a path embedded in a .cmd shim, escaping percent expansion."""
+    return '"' + str(value).replace("%", "%%") + '"'
+
+
 def _write_cmd_wrapper(path: Path, content: str) -> None:
-    """Write a .cmd shim, switching to UTF-8 when a path holds non-ASCII text.
+    """Write a .cmd shim atomically, switching to UTF-8 for non-ASCII paths.
 
     cmd.exe reads batch files in the active console code page, so a UTF-8 shim
     needs ``chcp 65001`` before the first non-ASCII line. ASCII shims keep the
-    plain fast path and leave the console code page alone.
+    plain fast path and leave the console code page alone. The write goes
+    through a same-directory temp file so a running shell never sees a
+    half-written shim.
     """
     try:
-        path.write_bytes(content.encode("ascii"))
-        return
+        content.encode("ascii")
+        encoding = "ascii"
     except UnicodeEncodeError:
-        pass
+        lines = content.split("\r\n")
+        if lines and lines[0].lower().startswith("@echo off"):
+            lines.insert(1, "chcp 65001 >nul")
+        content = "\r\n".join(lines)
+        encoding = "utf-8"
+    atomic_write_text(path, content, encoding=encoding)
 
-    lines = content.split("\r\n")
-    if lines and lines[0].lower().startswith("@echo off"):
-        lines.insert(1, "chcp 65001 >nul")
-    path.write_bytes("\r\n".join(lines).encode("utf-8"))
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Copy a script through a same-directory temp file and replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent)
+    )
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _deploy_scripts_and_shims() -> dict[str, str]:
@@ -420,7 +607,7 @@ def _deploy_scripts_and_shims() -> dict[str, str]:
     for fname in _WORKER_FILES:
         src = src_dir / fname
         if src.is_file():
-            shutil.copy2(src, SCRIPTS_DIR / fname)
+            _atomic_copy_file(src, SCRIPTS_DIR / fname)
 
     py_exe = shutil.which("python.exe")
     if py_exe and "WindowsApps" in py_exe:
@@ -432,26 +619,28 @@ def _deploy_scripts_and_shims() -> dict[str, str]:
         pyw_exe = str(Path(py_exe).with_name("pythonw.exe"))
         if not Path(pyw_exe).is_file():
             pyw_exe = py_exe
+        scripts = SCRIPTS_DIR
         wrappers = {
-            "opencode.cmd": f'@echo off\r\n"{py_exe}" "{SCRIPTS_DIR / "zen_lane.py"}" %*\r\nexit /b %ERRORLEVEL%\r\n',
-            "opencode-desktop.cmd": f'@echo off\r\nstart "" "{pyw_exe}" "{SCRIPTS_DIR / "zen_lane.py"}" --ouc-desktop %*\r\n',
-            "opencode-unlimited-hop.cmd": f'@echo off\r\n"{py_exe}" "{SCRIPTS_DIR / "zen_hop.py"}" %*\r\nexit /b %ERRORLEVEL%\r\n',
-            "opencode-unlimited-doctor.cmd": f'@echo off\r\n"{py_exe}" "{SCRIPTS_DIR / "doctor.py"}" %*\r\nexit /b %ERRORLEVEL%\r\n',
-            "opencode-unlimited-keeper.cmd": f'@echo off\r\n"{py_exe}" "{SCRIPTS_DIR / "warp_keeper.py"}" %*\r\nexit /b %ERRORLEVEL%\r\n',
-            "opencode-unlimited-guard.cmd": f'@echo off\r\n"{py_exe}" "{SCRIPTS_DIR / "zen_guard.py"}" %*\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode.cmd": f'@echo off\r\n{_cmd_quote_path(py_exe)} {_cmd_quote_path(scripts / "zen_lane.py")} %*\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode-desktop.cmd": f'@echo off\r\nstart "" {_cmd_quote_path(pyw_exe)} {_cmd_quote_path(scripts / "zen_lane.py")} --ouc-desktop %*\r\n',
+            "opencode-unlimited-hop.cmd": f'@echo off\r\n{_cmd_quote_path(py_exe)} {_cmd_quote_path(scripts / "zen_hop.py")} %*\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode-unlimited-doctor.cmd": f'@echo off\r\n{_cmd_quote_path(py_exe)} {_cmd_quote_path(scripts / "doctor.py")} %*\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode-unlimited-keeper.cmd": f'@echo off\r\n{_cmd_quote_path(py_exe)} {_cmd_quote_path(scripts / "warp_keeper.py")} %*\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode-unlimited-guard.cmd": f'@echo off\r\n{_cmd_quote_path(py_exe)} {_cmd_quote_path(scripts / "zen_guard.py")} %*\r\nexit /b %ERRORLEVEL%\r\n',
         }
         for name, content in wrappers.items():
             _write_cmd_wrapper(BIN_DIR / name, content)
     elif getattr(sys, "frozen", False):
         exe = sys.executable
         reset = 'set "PYINSTALLER_RESET_ENVIRONMENT=1"\r\n'
+        quoted_exe = _cmd_quote_path(exe)
         wrappers = {
-            "opencode.cmd": f'@echo off\r\n{reset}"{exe}" --lane %*\r\nexit /b %ERRORLEVEL%\r\n',
-            "opencode-desktop.cmd": f'@echo off\r\n{reset}start "" "{exe}" --lane --ouc-desktop %*\r\n',
-            "opencode-unlimited-hop.cmd": f'@echo off\r\n{reset}"{exe}" --hop %*\r\nexit /b %ERRORLEVEL%\r\n',
-            "opencode-unlimited-doctor.cmd": f'@echo off\r\n{reset}"{exe}" --doctor %*\r\nexit /b %ERRORLEVEL%\r\n',
-            "opencode-unlimited-keeper.cmd": f'@echo off\r\n{reset}"{exe}" --worker keeper\r\nexit /b %ERRORLEVEL%\r\n',
-            "opencode-unlimited-guard.cmd": f'@echo off\r\n{reset}"{exe}" --worker guard\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode.cmd": f'@echo off\r\n{reset}{quoted_exe} --lane %*\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode-desktop.cmd": f'@echo off\r\n{reset}start "" {quoted_exe} --lane --ouc-desktop %*\r\n',
+            "opencode-unlimited-hop.cmd": f'@echo off\r\n{reset}{quoted_exe} --hop %*\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode-unlimited-doctor.cmd": f'@echo off\r\n{reset}{quoted_exe} --doctor %*\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode-unlimited-keeper.cmd": f'@echo off\r\n{reset}{quoted_exe} --worker keeper\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode-unlimited-guard.cmd": f'@echo off\r\n{reset}{quoted_exe} --worker guard\r\nexit /b %ERRORLEVEL%\r\n',
         }
         for name, content in wrappers.items():
             _write_cmd_wrapper(BIN_DIR / name, content)
@@ -459,9 +648,60 @@ def _deploy_scripts_and_shims() -> dict[str, str]:
     return {"scripts_dir": str(SCRIPTS_DIR), "bin_dir": str(BIN_DIR)}
 
 
+_WORKER_SCRIPTS = {
+    "keeper": ("warp_keeper.py", "keeper"),
+    "guard": ("zen_guard.py", "guard"),
+    "watchdog": ("ouc_watchdog.py", "watchdog"),
+}
+
+
+def _norm_process_path(value: str) -> str:
+    raw = value.strip().strip('"').strip("'")
+    return raw.replace("/", "\\").rstrip("\\").lower()
+
+
+def _script_arg_matches(arg: str, script_name: str) -> bool:
+    """Match a worker script as an absolute path, never as a loose substring."""
+    raw = (arg or "").strip().strip('"').strip("'")
+    if not raw:
+        return False
+    norm_raw = _norm_process_path(raw)
+    norm_target = _norm_process_path(str(SCRIPTS_DIR / script_name))
+    if norm_raw == norm_target:
+        return True
+    is_abs = (
+        bool(re.match(r"^[A-Za-z]:[\\/]", raw))
+        or raw.startswith("\\\\")
+        or raw.startswith("/")
+    )
+    if not is_abs:
+        return False
+    parts = [part for part in norm_raw.split("\\") if part]
+    filename = script_name.lower()
+    return (
+        len(parts) >= 3
+        and parts[-1] == filename
+        and parts[-2] == "scripts"
+        and parts[-3] == "opencode-unlimited"
+    )
+
+
+def _has_worker_flag(args: list[str], worker_flag: str) -> bool:
+    tokens = [str(arg).strip().strip('"').strip("'").lower() for arg in args]
+    flag = worker_flag.lower()
+    for index, token in enumerate(tokens):
+        if token == "--worker" and index + 1 < len(tokens) and tokens[index + 1] == flag:
+            return True
+        if token == f"--worker={flag}":
+            return True
+    return False
+
+
 def _stop_worker_processes(name: str) -> tuple[int, str]:
-    """Stop the running keeper/guard process without touching tasks or service settings."""
-    script_name = "warp_keeper.py" if name == "keeper" else "zen_guard.py"
+    """Stop the running keeper/guard/watchdog process without touching tasks or service settings."""
+    script_name, worker_flag = _WORKER_SCRIPTS.get(
+        name, ("warp_keeper.py" if name == "keeper" else "zen_guard.py", name)
+    )
     me = os.getpid()
     targets = []
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
@@ -469,10 +709,12 @@ def _stop_worker_processes(name: str) -> tuple[int, str]:
             if proc.info["pid"] == me:
                 continue
             pname = (proc.info.get("name") or "").lower()
-            cmd = " ".join(proc.info.get("cmdline") or []).lower()
-            if pname in ("python.exe", "pythonw.exe") and script_name in cmd:
+            args = [str(x) for x in (proc.info.get("cmdline") or [])]
+            if pname in ("python.exe", "pythonw.exe") and any(
+                _script_arg_matches(arg, script_name) for arg in args[1:]
+            ):
                 targets.append(proc)
-            elif f"--worker {name}" in cmd:
+            elif _has_worker_flag(args, worker_flag):
                 targets.append(proc)
         except Exception:
             pass
@@ -588,6 +830,8 @@ class AvatarControlApi:
         self._probe: dict = {"ok": None, "code": "unknown", "ms": 0, "ts": 0}
         self._probe_checking = False
         self._probe_ts = 0.0
+        self._state_cache_lock = threading.Lock()
+        self._probe_cache: dict[str, tuple[float, object]] = {}
         self._repair_lock = threading.Lock()
         self._repair_last: dict[str, float] = {}
         self._repair_actions: list[dict] = []
@@ -599,6 +843,34 @@ class AvatarControlApi:
         self._auto_heal_warp_startup()
         threading.Thread(target=self._auto_repair_loop, daemon=True).start()
 
+    def _acquire_action_lock(self, blocking: bool = False) -> bool:
+        """Acquire the shared action lock; reentrant for the same thread.
+
+        Tests and alternate callers sometimes hand us a plain ``threading.Lock``,
+        so ownership is tracked here instead of relying on ``RLock``.
+        """
+        me = threading.get_ident()
+        owner = getattr(self, "_action_owner", None)
+        if owner == me:
+            self._action_depth = int(getattr(self, "_action_depth", 1) or 1) + 1
+            return True
+        lock = self._action_lock
+        acquired = lock.acquire() if blocking else lock.acquire(blocking=False)
+        if not acquired:
+            return False
+        self._action_owner = me
+        self._action_depth = 1
+        return True
+
+    def _release_action_lock(self) -> None:
+        depth = int(getattr(self, "_action_depth", 1) or 1) - 1
+        if depth > 0:
+            self._action_depth = depth
+            return
+        self._action_depth = 0
+        self._action_owner = None
+        self._action_lock.release()
+
     def _load_repair_setting(self) -> bool:
         try:
             data = json.loads(AUTO_REPAIR_FILE.read_text(encoding="utf-8"))
@@ -608,9 +880,9 @@ class AvatarControlApi:
 
     def _save_repair_setting(self, enabled: bool) -> None:
         try:
-            tmp = AUTO_REPAIR_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"enabled": enabled}), encoding="utf-8")
-            tmp.replace(AUTO_REPAIR_FILE)
+            atomic_write_text(
+                AUTO_REPAIR_FILE, json.dumps({"enabled": enabled}), encoding="utf-8"
+            )
         except Exception:
             pass
 
@@ -626,71 +898,76 @@ class AvatarControlApi:
             time.sleep(AUTO_REPAIR_TICK)
 
     def _auto_repair_tick(self) -> None:
-        now = time.monotonic()
-        with self._repair_lock:
-            recent = [a for a in self._repair_actions if now - a["mono"] < 3600.0]
-            if len(recent) >= AUTO_REPAIR_MAX_PER_HOUR:
-                self._repair_status = (
-                    "Several repairs did not restore the route. Check the Connection tab; "
-                    "auto-repair will try again later."
-                )
-                return
-
-        if self._action_lock.locked():
+        if not self._acquire_action_lock(blocking=False):
             return  # a user action or rotation is running
+        try:
+            now = time.monotonic()
+            with self._repair_lock:
+                recent = [a for a in self._repair_actions if now - a["mono"] < 3600.0]
+                if len(recent) >= AUTO_REPAIR_MAX_PER_HOUR:
+                    self._repair_status = (
+                        "Several repairs did not restore the route. Check the Connection tab; "
+                        "auto-repair will try again later."
+                    )
+                    return
 
-        state = self.get_state()
-        services = state["services"]
-        warp = state["warp"]
-        proxy = state.get("proxy") or {}
-        probe = state.get("probe") or {}
-        mode = state["egress"].get("mode", "warp")
-        wired = state["lane"]["desktop_service_wired"] or state["lane"]["path_wired"]
+            state = self.get_state()
+            services = state["services"]
+            warp = state["warp"]
+            proxy = state.get("proxy") or {}
+            probe = state.get("probe") or {}
+            mode = state["egress"].get("mode", "warp")
+            wired = state["lane"]["desktop_service_wired"] or state["lane"]["path_wired"]
 
-        action = ""
-        reason = ""
-        keeper_allowed = services["keeper_running"] or task_enabled(TASK_KEEPER)
-        if wired and not services["proxy_listening"] and keeper_allowed:
-            action, reason = "start_keeper", "OpenCode is wired to the local proxy but it stopped"
-        elif services["keeper_running"] and services["keeper_heartbeat"] is not None and services["keeper_heartbeat"] > HEARTBEAT_STALE:
-            action, reason = "restart_keeper", "The background service stopped responding"
-        elif mode in ("warp", "clean") and not warp["connected"] and not warp["rotating"]:
-            action, reason = "connect_warp", "WARP is disconnected"
-        elif mode in ("warp", "clean") and services["proxy_listening"] and not warp["rotating"]:
-            code = probe.get("code", "")
-            failing = proxy.get("fallback_active") or code in ("upstream", "timeout")
-            if failing:
-                last_hop = self._repair_last.get("hop", 0.0)
-                if proxy.get("fallback_active") and now - last_hop > 600.0 and proxy.get("errors_5m", 0) >= 4:
-                    action, reason = "repair_warp", "The tunnel kept failing after an edge change"
-                else:
-                    action, reason = "hop", "The local proxy could not reach opencode.ai"
-        if not action:
-            self._repair_status = "Watching for connection problems"
-            return
-
-        with self._repair_lock:
-            last = self._repair_last.get(action, 0.0)
-            if now - last < AUTO_REPAIR_COOLDOWNS.get(action, 300.0):
+            action = ""
+            reason = ""
+            keeper_allowed = services["keeper_running"] or task_enabled(TASK_KEEPER)
+            if wired and not services["proxy_listening"] and keeper_allowed:
+                action, reason = "start_keeper", "OpenCode is wired to the local proxy but it stopped"
+            elif services["keeper_running"] and (
+                services["keeper_heartbeat"] is None
+                or services["keeper_heartbeat"] > HEARTBEAT_STALE
+            ):
+                action, reason = "restart_keeper", "The background service stopped responding"
+            elif mode in ("warp", "clean") and not warp["connected"] and not warp["rotating"]:
+                action, reason = "connect_warp", "WARP is disconnected"
+            elif mode in ("warp", "clean") and services["proxy_listening"] and not warp["rotating"]:
+                code = probe.get("code", "")
+                failing = proxy.get("fallback_active") or code in ("upstream", "timeout")
+                if failing:
+                    last_hop = self._repair_last.get("hop", 0.0)
+                    if proxy.get("fallback_active") and now - last_hop > 600.0 and proxy.get("errors_5m", 0) >= 4:
+                        action, reason = "repair_warp", "The tunnel kept failing after an edge change"
+                    else:
+                        action, reason = "hop", "The local proxy could not reach opencode.ai"
+            if not action:
+                self._repair_status = "Watching for connection problems"
                 return
-            self._repair_last[action] = now
 
-        self._repair_status = f"Repairing: {reason.lower()}..."
-        result = self._run_repair_action(action)
-        entry = {
-            "ts": int(time.time()),
-            "mono": time.monotonic(),
-            "action": action,
-            "reason": reason,
-            "ok": bool(result.get("ok")),
-            "message": str(result.get("message", ""))[:240],
-        }
-        with self._repair_lock:
-            self._repair_actions = (self._repair_actions + [entry])[-20:]
-        append_log(AUTO_REPAIR_LOG, f"{'ok' if entry['ok'] else 'failed'} {action}: {entry['message']}")
-        self._repair_status = (
-            f"Repaired: {reason}." if entry["ok"] else f"Could not repair automatically: {entry['message']}"
-        )
+            with self._repair_lock:
+                last = self._repair_last.get(action, 0.0)
+                if now - last < AUTO_REPAIR_COOLDOWNS.get(action, 300.0):
+                    return
+                self._repair_last[action] = now
+
+            self._repair_status = f"Repairing: {reason.lower()}..."
+            result = self._run_repair_action(action)
+            entry = {
+                "ts": int(time.time()),
+                "mono": time.monotonic(),
+                "action": action,
+                "reason": reason,
+                "ok": bool(result.get("ok")),
+                "message": str(result.get("message", ""))[:240],
+            }
+            with self._repair_lock:
+                self._repair_actions = (self._repair_actions + [entry])[-20:]
+            append_log(AUTO_REPAIR_LOG, f"{'ok' if entry['ok'] else 'failed'} {action}: {entry['message']}")
+            self._repair_status = (
+                f"Repaired: {reason}." if entry["ok"] else f"Could not repair automatically: {entry['message']}"
+            )
+        finally:
+            self._release_action_lock()
 
     def _run_repair_action(self, action: str) -> dict:
         if action == "start_keeper":
@@ -746,14 +1023,19 @@ class AvatarControlApi:
             if not is_mutex_held(mutex):
                 continue
             age = _heartbeat_age(heartbeat)
-            if age is None or age <= HEARTBEAT_STALE:
+            if age is not None and age <= HEARTBEAT_STALE:
                 continue
             _stop_worker_processes(name)
             time.sleep(0.5)
             self.toggle_worker(name, True)
+            detail = (
+                "had no heartbeat"
+                if age is None
+                else f"had not reported in {int(age)}s"
+            )
             append_log(
                 KEEPER_LOG_FILE,
-                f"{name} was running but had not reported in {int(age)}s - restarted",
+                f"{name} was running but {detail} - restarted",
             )
 
     def _ensure_lane_running(self) -> None:
@@ -881,10 +1163,48 @@ class AvatarControlApi:
 
         threading.Thread(target=_run, daemon=True).start()
 
-    def get_state(self, force_egress: bool = False) -> dict:
+    def _ensure_probe_cache(self) -> None:
+        if not hasattr(self, "_probe_cache") or not hasattr(self, "_state_cache_lock"):
+            with _PROBE_CACHE_INIT_LOCK:
+                if not hasattr(self, "_probe_cache"):
+                    self._probe_cache = {}
+                if not hasattr(self, "_state_cache_lock"):
+                    self._state_cache_lock = threading.Lock()
+
+    def _cached_probe(self, key: str, ttl: float, factory, *, fresh: bool = False):
+        self._ensure_probe_cache()
+        now = time.monotonic()
+        if not fresh:
+            with self._state_cache_lock:
+                hit = self._probe_cache.get(key)
+                if hit is not None and (now - hit[0]) < ttl:
+                    return copy.deepcopy(hit[1])
+        value = factory()
+        with self._state_cache_lock:
+            self._probe_cache[key] = (time.monotonic(), copy.deepcopy(value))
+        return value
+
+    @staticmethod
+    def _probe_warp() -> tuple[str, bool, str, str]:
         warp_bin = find_warp_cli()
-        connected, mode, status_text = warp_status(warp_bin) if warp_bin else (False, "", "Not Installed")
-        local_v6 = get_warp_local_v6() or ""
+        if not warp_bin:
+            return "", False, "", "Not Installed"
+        connected, mode, status_text = warp_status(warp_bin)
+        return warp_bin, connected, mode, status_text
+
+    def get_state(self, force_egress: bool = False) -> dict:
+        warp_bin, connected, mode, status_text = self._cached_probe(
+            "warp_status",
+            WARP_STATUS_TTL,
+            self._probe_warp,
+            fresh=force_egress,
+        )
+        local_v6 = self._cached_probe(
+            "local_v6",
+            LOCAL_V6_TTL,
+            lambda: get_warp_local_v6() or "",
+            fresh=force_egress,
+        )
 
         egress_mode = "warp"
         try:
@@ -940,14 +1260,34 @@ class AvatarControlApi:
             val = override_file.read_text(encoding="utf-8").strip()
             if val:
                 edge_override = val
-        edge_health = _edge_health_summary()
+        edge_health = self._cached_probe(
+            "edge_health",
+            EDGE_SUMMARY_TTL,
+            _edge_health_summary,
+            fresh=force_egress,
+        )
         validated_pool = list(edge_health.get("healthy") or [])
         self._edge_pool = validated_pool
 
-        svc_wired = service_proxy_wired()
+        svc_wired = self._cached_probe(
+            "service_wired",
+            SERVICE_WIRING_TTL,
+            service_proxy_wired,
+            fresh=force_egress,
+        )
 
-        cli_path = find_opencode_cli() or ""
-        desktop_path = find_opencode_desktop() or ""
+        cli_path = self._cached_probe(
+            "cli_path",
+            BINARY_SCAN_TTL,
+            lambda: find_opencode_cli() or "",
+            fresh=force_egress,
+        )
+        desktop_path = self._cached_probe(
+            "desktop_path",
+            BINARY_SCAN_TTL,
+            lambda: find_opencode_desktop() or "",
+            fresh=force_egress,
+        )
         log_size = OPENCODE_LOG_FILE.stat().st_size if OPENCODE_LOG_FILE.is_file() else 0
         keeper_hb = _heartbeat_age(KEEPER_LOG_FILE.parent / "heartbeat.txt")
         guard_hb = _heartbeat_age(GUARD_LOG_FILE.parent / "heartbeat.txt")
@@ -961,6 +1301,31 @@ class AvatarControlApi:
         except Exception:
             proxy = {}
         proxy["fallback_active"] = (LANE_DIR / "fallback.flag").is_file()
+        proxy = _redact_nested(proxy)
+
+        keeper_task, guard_task = self._cached_probe(
+            "tasks",
+            TASK_STATUS_TTL,
+            lambda: (task_exists(TASK_KEEPER), task_exists(TASK_GUARD)),
+            fresh=force_egress,
+        )
+        firewall_installed = self._cached_probe(
+            "firewall",
+            FIREWALL_STATUS_TTL,
+            is_killswitch_installed,
+            fresh=force_egress,
+        )
+        db_stats = self._cached_probe(
+            "db_stats", DB_STATS_TTL, _read_db_stats, fresh=force_egress
+        )
+
+        def _path_probe() -> tuple[bool, bool]:
+            present, first = _user_path_state()
+            return present and first, present
+
+        path_wired, path_present = self._cached_probe(
+            "path_state", PATH_STATE_TTL, _path_probe, fresh=force_egress
+        )
 
         state = {
             "warp": {
@@ -981,11 +1346,11 @@ class AvatarControlApi:
             "services": {
                 "keeper_running": is_mutex_held("OpencodeUnlimitedKeeper"),
                 "guard_running": is_mutex_held("OpencodeUnlimitedGuard"),
-                "keeper_task": task_exists(TASK_KEEPER),
-                "guard_task": task_exists(TASK_GUARD),
+                "keeper_task": keeper_task,
+                "guard_task": guard_task,
                 "proxy_listening": _port_open(SERVICE_PROXY_PORT),
                 "proxy_port": SERVICE_PROXY_PORT,
-                "firewall_installed": is_killswitch_installed(),
+                "firewall_installed": firewall_installed,
                 "is_admin": is_admin(),
                 "auto_resume": self._is_auto_resume_active(),
                 "keeper_heartbeat": keeper_hb,
@@ -999,8 +1364,8 @@ class AvatarControlApi:
                 "strict_mode": (LANE_DIR / "strict_proxy.flag").is_file(),
                 "cli_path": cli_path,
                 "desktop_path": desktop_path,
-                "path_wired": _user_path_has_bin(),
-                "path_present": _user_path_state()[0],
+                "path_wired": path_wired,
+                "path_present": path_present,
                 "desktop_service_wired": svc_wired,
                 "scripts_installed": (SCRIPTS_DIR / "warp_keeper.py").is_file(),
             },
@@ -1011,14 +1376,14 @@ class AvatarControlApi:
                 "last_hop": int(guard_state.get("last_hop", 0) or 0),
                 "failed_hops": int(guard_state.get("failed_hops", 0) or 0),
                 "backoff_until": int(guard_state.get("backoff_until", 0) or 0),
-                "db": _read_db_stats(),
+                "db": db_stats,
                 "log_size_bytes": log_size,
             },
             "logs": {
-                "guard": _tail_lines(GUARD_LOG_FILE, 75),
-                "keeper": _tail_lines(KEEPER_LOG_FILE, 75),
-                "opencode": opencode_lines[-55:],
-                "proxy": _tail_lines(LANE_DIR / "proxy.log", 75),
+                "guard": [redact_proxy_credentials(line) for line in _tail_lines(GUARD_LOG_FILE, 75)],
+                "keeper": [redact_proxy_credentials(line) for line in _tail_lines(KEEPER_LOG_FILE, 75)],
+                "opencode": [redact_proxy_credentials(line) for line in opencode_lines[-55:]],
+                "proxy": [redact_proxy_credentials(line) for line in _tail_lines(LANE_DIR / "proxy.log", 75)],
             },
             "egress": self._get_egress_state(),
             "proxy": proxy,
@@ -1364,15 +1729,33 @@ class AvatarControlApi:
             return self.install_or_repair()
         if action == "connect_opencode":
             res = self.toggle_desktop_service_proxy(True)
+            if not isinstance(res, dict):
+                return {"ok": False, "message": "Desktop service wiring returned an unexpected result."}
             if res.get("ok"):
+                failures: list[str] = []
                 try:
-                    _deploy_scripts_and_shims()
-                    _update_user_path(True)
-                except Exception:
-                    pass
-                res["message"] = (
-                    "OpenCode is connected to the local proxy. Close and reopen OpenCode so it picks up the change."
-                )
+                    deployed = _deploy_scripts_and_shims()
+                    if not isinstance(deployed, dict) or not deployed.get("bin_dir"):
+                        failures.append("script/shim deployment did not report a shim directory")
+                except Exception as exc:
+                    failures.append(f"script/shim deployment: {exc}")
+                try:
+                    if not _update_user_path(True):
+                        failures.append("PATH update failed")
+                except Exception as exc:
+                    failures.append(f"PATH update: {exc}")
+                if failures:
+                    res = dict(res)
+                    res["ok"] = False
+                    res["failed"] = failures
+                    res["message"] = (
+                        "OpenCode is connected to the local proxy, but setup did not finish: "
+                        + "; ".join(failures)
+                    )
+                else:
+                    res["message"] = (
+                        "OpenCode is connected to the local proxy. Close and reopen OpenCode so it picks up the change."
+                    )
             return res
         if action == "install_warp":
             webbrowser.open("https://one.one.one.one/")
@@ -1429,7 +1812,7 @@ class AvatarControlApi:
 
     def restart_workers(self) -> dict:
         """Restart the keeper and guard with the code currently deployed, without changing service wiring."""
-        if not self._action_lock.acquire(blocking=False):
+        if not self._acquire_action_lock(blocking=False):
             return {"ok": False, "message": "Another rotation or setup action is already running."}
         try:
             _deploy_scripts_and_shims()
@@ -1449,7 +1832,7 @@ class AvatarControlApi:
                 "message": "Workers restarted, but the local proxy is not listening yet. Check the Keeper log.",
             }
         finally:
-            self._action_lock.release()
+            self._release_action_lock()
 
     def _get_egress_state(self) -> dict:
         try:
@@ -1460,10 +1843,13 @@ class AvatarControlApi:
             target = get_active_tor_target()
             from proxy_chain import get_current_custom_proxy
             cur_h, cur_p, cur_i, cur_total = get_current_custom_proxy()
+            custom_proxy = cfg.get("custom_proxy", "127.0.0.1:10808")
             return {
                 "mode": cfg.get("mode", "warp"),
                 "warp_scope": cfg.get("warp_scope", "isolated"),
-                "custom_proxy": cfg.get("custom_proxy", "127.0.0.1:10808"),
+                # Never send inline credentials to the WebView; the display
+                # value masks passwords while keeping host:port readable.
+                "custom_proxy_display": redact_proxy_credentials(str(custom_proxy)),
                 "custom_type": cfg.get("custom_type", "socks5"),
                 "custom_pool_count": cur_total,
                 "custom_current_node": f"{cur_h}:{cur_p} (#{cur_i + 1}/{cur_total})",
@@ -1474,7 +1860,7 @@ class AvatarControlApi:
             }
         except Exception as exc:
             fallback_scope = "tun" if sys.platform == "win32" else "isolated"
-            return {"mode": "warp", "warp_scope": fallback_scope, "error": str(exc), "clean_endpoints": []}
+            return {"mode": "warp", "warp_scope": fallback_scope, "error": redact_proxy_credentials(str(exc)), "clean_endpoints": []}
 
     def set_warp_scope(self, scope: str) -> dict:
         from proxy_chain import get_egress_config, set_egress_config
@@ -1553,12 +1939,47 @@ class AvatarControlApi:
         if chosen not in ("warp", "tor", "custom", "clean"):
             return {"ok": False, "message": f"Unknown egress mode: {mode}"}
         current = get_egress_config()
+        if chosen == "custom":
+            ok_proxy, resolved_proxy, proxy_error = _resolve_custom_proxy_input(
+                custom_proxy,
+                str(current.get("custom_proxy", "127.0.0.1:10808")),
+            )
+            if not ok_proxy:
+                return {"ok": False, "message": proxy_error}
+            effective_proxy = resolved_proxy
+            effective_type = custom_type
+        else:
+            # Switching to WARP/Tor/clean must not wipe the saved custom pool.
+            effective_proxy = str(current.get("custom_proxy", "127.0.0.1:10808"))
+            effective_type = str(current.get("custom_type", "socks5"))
+        if chosen == "custom":
+            # Validate the listener before persisting the route so a dead
+            # proxy cannot replace a working configuration.
+            from proxy_chain import parse_proxy_specs
+
+            first = parse_proxy_specs(effective_proxy, effective_type)[0]
+            try:
+                with socket.create_connection(
+                    (first["host"], int(first["port"])), timeout=2.5
+                ):
+                    pass
+            except OSError:
+                return {
+                    "ok": False,
+                    "config": _redact_egress_config(current),
+                    "message": (
+                        f"Custom route not saved: nothing is listening at "
+                        f"{first['host']}:{first['port']}. Start that proxy, then pick "
+                        "Custom again."
+                    ),
+                }
         cfg = set_egress_config(
             chosen,
-            custom_proxy,
-            custom_type,
+            effective_proxy,
+            effective_type,
             warp_scope=current.get("warp_scope"),
         )
+        public_cfg = _redact_egress_config(cfg)
         # The user picked this route, so the keeper must not undo it later.
         clear_auto_tor()
         note = ""
@@ -1572,38 +1993,19 @@ class AvatarControlApi:
                     if find_tor_exe()
                     else " Tor is starting; the first run fetches the Tor bundle, which takes a minute."
                 )
-        elif chosen == "custom":
-            from proxy_chain import parse_proxy_specs
-
-            first = parse_proxy_specs(custom_proxy, custom_type)[0]
-            try:
-                with socket.create_connection(
-                    (first["host"], int(first["port"])), timeout=2.5
-                ):
-                    pass
-            except OSError:
-                return {
-                    "ok": False,
-                    "config": cfg,
-                    "message": (
-                        f"Custom route saved, but nothing is listening at "
-                        f"{first['host']}:{first['port']}. Start that proxy, then pick "
-                        "Custom again."
-                    ),
-                }
         scope = str(cfg.get("warp_scope") or ("tun" if sys.platform == "win32" else "isolated"))
         status = apply_warp_for_egress(chosen, scope, warp_bin=find_warp_cli())
         if chosen in ("warp", "clean") and status == "connect-failed":
             return {
                 "ok": False,
-                "config": cfg,
+                "config": public_cfg,
                 "message": f"Egress saved as {chosen.upper()}, but WARP did not connect.",
             }
         self._refresh_egress_async(force=True)
         message = f"Active egress switched to: {chosen.upper()}{note}"
         if chosen in ("tor", "custom"):
             message += " WARP is parked in proxy mode so it cannot capture this route."
-        return {"ok": True, "config": cfg, "message": message}
+        return {"ok": True, "config": public_cfg, "message": message}
 
     def rotate_tor_circuit(self) -> dict:
         from tor_manager import rotate_tor_circuit
@@ -1710,7 +2112,7 @@ class AvatarControlApi:
         return {"ok": rc == 0, "message": "WARP disconnected." if rc == 0 else msg}
 
     def hop_now(self) -> dict:
-        if not self._action_lock.acquire(blocking=False):
+        if not self._acquire_action_lock(blocking=False):
             return {"ok": False, "message": "Another rotation or setup action is already running."}
         try:
             try:
@@ -1762,33 +2164,36 @@ class AvatarControlApi:
                 self._egress_v6 = new_v6
                 self._last_egress_ts = time.time()
             # Trigger edge re-roll on persistent proxy
-            if (LANE_DIR / "edge_override.txt").is_file():
-                ov = (LANE_DIR / "edge_override.txt").read_text(encoding="utf-8").strip().lower()
-            else:
-                ov = "auto"
-            if ov == "auto":
-                (LANE_DIR / "edge_reroll").write_text(str(time.time()), encoding="utf-8")
-            # Record hop in state.json
-            if GUARD_STATE_FILE.is_file():
-                try:
-                    st = json.loads(GUARD_STATE_FILE.read_text(encoding="utf-8"))
-                except Exception:
+            with file_lock(_edge_override_lock_path()):
+                override_path = LANE_DIR / "edge_override.txt"
+                if override_path.is_file():
+                    ov = override_path.read_text(encoding="utf-8").strip().lower()
+                else:
+                    ov = "auto"
+                if ov == "auto":
+                    atomic_write_text(LANE_DIR / "edge_reroll", str(time.time()), encoding="utf-8")
+            # Record hop in state.json without clobbering a concurrent guard write.
+            with file_lock(_guard_state_lock_path()):
+                if GUARD_STATE_FILE.is_file():
+                    try:
+                        st = json.loads(GUARD_STATE_FILE.read_text(encoding="utf-8"))
+                    except Exception:
+                        st = {}
+                else:
                     st = {}
-            else:
-                st = {}
-            st["hops"] = int(st.get("hops", 0) or 0) + 1
-            st["last_hop"] = int(time.time())
-            st["current"] = new_v6
-            # A manual rotation is an explicit request to try again now.
-            st["failed_hops"] = 0
-            st["backoff_until"] = 0
-            st["hop_counted"] = 0
-            GUARD_STATE_FILE.write_text(json.dumps(st), encoding="utf-8")
+                st["hops"] = int(st.get("hops", 0) or 0) + 1
+                st["last_hop"] = int(time.time())
+                st["current"] = new_v6
+                # A manual rotation is an explicit request to try again now.
+                st["failed_hops"] = 0
+                st["backoff_until"] = 0
+                st["hop_counted"] = 0
+                atomic_write_text(GUARD_STATE_FILE, json.dumps(st), encoding="utf-8")
             old_p = normalize_v6_64(old_v6) or "?"
             new_p = normalize_v6_64(new_v6) or new_v6
             return {"ok": True, "message": f"Rotated /64: {old_p} -> {new_p}"}
         finally:
-            self._action_lock.release()
+            self._release_action_lock()
 
     def toggle_worker(self, name: str, enable: bool) -> dict:
         if name not in ("keeper", "guard"):
@@ -1799,8 +2204,15 @@ class AvatarControlApi:
 
         if not enable:
             if name == "keeper":
-                WORKERS_OFF_FILE.parent.mkdir(parents=True, exist_ok=True)
-                WORKERS_OFF_FILE.write_text(str(int(time.time())), encoding="utf-8")
+                try:
+                    atomic_write_text(
+                        WORKERS_OFF_FILE, str(int(time.time())), encoding="ascii"
+                    )
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "message": f"Could not record that the lane was stopped: {exc}",
+                    }
             # Disable the logon task first so its restart-on-failure policy
             # cannot bring the worker back after the kill below.
             if task_exists(task_name):
@@ -1811,22 +2223,31 @@ class AvatarControlApi:
             # state and starts the worker again at logon.
             self._clear_run_entries((task_name,))
             killed, error = _stop_worker_processes(name)
+            problems: list[str] = []
             if name == "keeper":
-                self.toggle_desktop_service_proxy(False)
+                proxy_res = self.toggle_desktop_service_proxy(False)
+                if not proxy_res.get("ok"):
+                    problems.append(
+                        str(proxy_res.get("message") or "OpenCode service restore failed")
+                    )
             if error:
-                return {
-                    "ok": False,
-                    "message": f"Stopped {killed} {name} process{'es' if killed != 1 else ''}, but {error}. "
-                    "Close OpenCode or run this app as administrator, then try again.",
-                }
+                problems.append(
+                    f"{error}. Close OpenCode or run this app as administrator, then try again."
+                )
             if task_exists(task_name) and task_enabled(task_name):
                 # The disable was refused (usually a task registered by an
                 # elevated install). Saying "stopped" here would be a lie: the
                 # logon trigger brings it straight back.
+                problems.append(
+                    f"its logon task is still enabled. Run the app as administrator so it stays off."
+                )
+            if problems:
                 return {
                     "ok": False,
-                    "message": f"Stopped the running {name}, but its logon task is still enabled. "
-                    "Run the app as administrator so it stays off.",
+                    "message": (
+                        f"Stopped {killed} {name} process{'es' if killed != 1 else ''}, but "
+                        + "; ".join(problems)
+                    ),
                 }
             return {"ok": True, "message": f"Stopped {name} ({killed} process{'es' if killed != 1 else ''})."}
 
@@ -1888,45 +2309,62 @@ class AvatarControlApi:
                 return {"ok": False, "message": f"Proxy port {SERVICE_PROXY_PORT} is not listening. Check WARP Keeper."}
 
         # 2. Update service.json directly so unrelated keys such as the
-        #    service password are preserved.
-        try:
-            cfg = {}
-            if cfg_file.is_file():
-                try:
-                    cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
-            if not isinstance(cfg.get("env"), dict):
-                cfg["env"] = {}
+        #    service password are preserved. A damaged file is never treated as
+        #    empty: overwriting it would silently drop the user's settings.
+        cfg: dict = {}
+        if cfg_file.is_file():
+            try:
+                loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "message": (
+                        f"service.json is not valid JSON; left unchanged ({exc}). "
+                        "Fix or remove the file, then try again."
+                    ),
+                }
+            if not isinstance(loaded, dict):
+                return {
+                    "ok": False,
+                    "message": "service.json is not a JSON object; left unchanged.",
+                }
+            cfg = loaded
+        raw_env = cfg.get("env")
+        env_is_dict = isinstance(raw_env, dict)
+        env = raw_env if env_is_dict else {}
 
-            if enable:
-                for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
-                    cfg["env"][k] = proxy_url
-                for k in ("NO_PROXY", "no_proxy"):
-                    cfg["env"][k] = "127.0.0.1,localhost,::1"
+        if enable:
+            for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+                env[k] = proxy_url
+            for k in ("NO_PROXY", "no_proxy"):
+                env[k] = "127.0.0.1,localhost,::1"
+            cfg["env"] = env
+        elif env_is_dict:
+            for k in _SERVICE_ENV_KEYS:
+                env.pop(k, None)
+            if env:
+                cfg["env"] = env
             else:
-                for k in _SERVICE_ENV_KEYS:
-                    cfg["env"].pop(k, None)
-                if not cfg["env"]:
-                    cfg.pop("env", None)
-            cfg_file.parent.mkdir(parents=True, exist_ok=True)
-            cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+                cfg.pop("env", None)
+        try:
+            atomic_write_text(cfg_file, json.dumps(cfg, indent=2), encoding="utf-8")
         except Exception as exc:
             return {"ok": False, "message": f"Failed updating service.json: {exc}"}
 
         # 3. Ask the OpenCode CLI to apply the same settings and restart.
+        cli_warnings: list[str] = []
         oc = find_opencode_cli()
         if oc:
             try:
+                commands: list[list[str]] = []
                 if enable:
                     for key in ("HTTPS_PROXY", "HTTP_PROXY"):
-                        run_hidden(
+                        commands.append(
                             opencode_command(
                                 oc, ["service", "set", "env", key, proxy_url]
-                            ),
-                            timeout=4.0,
+                            )
                         )
-                    run_hidden(
+                    commands.append(
                         opencode_command(
                             oc,
                             [
@@ -1936,32 +2374,45 @@ class AvatarControlApi:
                                 "NO_PROXY",
                                 "127.0.0.1,localhost,::1",
                             ],
-                        ),
-                        timeout=4.0,
+                        )
                     )
                 else:
                     for key in _SERVICE_ENV_KEYS:
-                        run_hidden(
-                            opencode_command(oc, ["service", "unset", "env", key]),
-                            timeout=4.0,
+                        commands.append(
+                            opencode_command(oc, ["service", "unset", "env", key])
                         )
-                run_hidden(
-                    opencode_command(oc, ["service", "restart"]), timeout=15.0
-                )
-            except Exception:
-                pass
+                commands.append(opencode_command(oc, ["service", "restart"]))
+                for cmd in commands:
+                    try:
+                        res = run_hidden(cmd, timeout=15.0 if "restart" in cmd else 4.0)
+                        if getattr(res, "returncode", 0) not in (0, None):
+                            cli_warnings.append(
+                                f"{' '.join(cmd[1:4])} exited {res.returncode}"
+                            )
+                    except Exception as exc:
+                        cli_warnings.append(str(exc))
+            except Exception as exc:
+                cli_warnings.append(str(exc))
 
         if not enable:
-            _restore_client_provider()
+            ok, detail = _unwire_client_provider(force=True)
+            if not ok:
+                return {
+                    "ok": False,
+                    "message": (
+                        "OpenCode service proxy removed, but the model provider "
+                        f"could not be restored: {detail}"
+                    ),
+                }
 
-        return {
-            "ok": True,
-            "message": (
-                f"OpenCode Desktop service wired to {proxy_url}."
-                if enable
-                else "OpenCode Desktop service restored to direct egress."
-            ),
-        }
+        message = (
+            f"OpenCode Desktop service wired to {proxy_url}."
+            if enable
+            else "OpenCode Desktop service restored to direct egress."
+        )
+        if cli_warnings:
+            message += f" CLI warning: {cli_warnings[0]}."
+        return {"ok": True, "message": message}
 
     # -- autostart bookkeeping -----------------------------------------
 
@@ -2047,8 +2498,13 @@ class AvatarControlApi:
             pass
         return removed
 
+    @staticmethod
+    def _ps_quote(value: object) -> str:
+        """Single-quote a value for a PowerShell command string."""
+        return "'" + str(value).replace("'", "''") + "'"
+
     def toggle_autostart(self, enable: bool) -> dict:
-        names = (TASK_KEEPER, TASK_GUARD)
+        names = (TASK_KEEPER, TASK_GUARD, TASK_WATCHDOG)
         if not enable:
             for tn in (TASK_KEEPER, TASK_GUARD, TASK_WATCHDOG):
                 if task_exists(tn):
@@ -2083,20 +2539,22 @@ class AvatarControlApi:
         commands: list[tuple[str, str]] = []
         for tn, script_name, flag in targets:
             if pyw and (SCRIPTS_DIR / script_name).is_file():
-                exe, ps_arg = pyw, f"'\"{SCRIPTS_DIR / script_name}\"'"
+                exe = pyw
+                ps_arg = self._ps_quote(f'"{SCRIPTS_DIR / script_name}"')
                 command = f'"{pyw}" "{SCRIPTS_DIR / script_name}"'
             else:
-                exe, ps_arg = sys.executable, f"'--worker {flag}'"
+                exe = sys.executable
+                ps_arg = self._ps_quote(f"--worker {flag}")
                 command = f'"{sys.executable}" --worker {flag}'
             commands.append((tn, command))
             ps = (
-                f"$a=New-ScheduledTaskAction -Execute '{exe}' -Argument {ps_arg};"
+                f"$a=New-ScheduledTaskAction -Execute {self._ps_quote(exe)} -Argument {ps_arg};"
                 f"$t=New-ScheduledTaskTrigger -AtLogOn -User \"$env:USERDOMAIN\\$env:USERNAME\";"
                 f"$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
                 f"-StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 "
                 f"-RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew;"
-                f"Unregister-ScheduledTask -TaskName '{tn}' -Confirm:$false -ErrorAction SilentlyContinue;"
-                f"Register-ScheduledTask -TaskName '{tn}' -Action $a -Trigger $t -Settings $s | Out-Null"
+                f"Unregister-ScheduledTask -TaskName {self._ps_quote(tn)} -Confirm:$false -ErrorAction SilentlyContinue;"
+                f"Register-ScheduledTask -TaskName {self._ps_quote(tn)} -Action $a -Trigger $t -Settings $s | Out-Null"
             )
             res = run_hidden(["powershell.exe", "-NoProfile", "-Command", ps], timeout=12.0)
             if res.returncode != 0:
@@ -2104,15 +2562,36 @@ class AvatarControlApi:
         labels = ", ".join(tn.rsplit("-", 1)[-1] for tn, _script, _flag in targets)
         if failed:
             # Task registration needs elevation. The Run key does not, and it is
-            # the same fallback the installer uses, so the lane still comes back
-            # at logon on a standard user account.
-            written = self._write_run_entries(commands)
-            if written == len(commands):
+            # the same fallback the installer uses. Only the tasks that actually
+            # failed are written there; writing all commands would start the
+            # tasks that did register a second time as well.
+            failed_set = set(failed)
+            fallback_entries = [
+                (tn, command) for tn, command in commands if tn in failed_set
+            ]
+            written = self._write_run_entries(fallback_entries)
+            if written == len(fallback_entries):
+                failed_labels = ", ".join(
+                    tn.rsplit("-", 1)[-1] for tn in failed
+                )
+                if len(failed) == len(targets):
+                    return {
+                        "ok": True,
+                        "message": (
+                            f"Logon task was refused, so {failed_labels} start at logon from the "
+                            "Run key instead."
+                        ),
+                    }
+                ok_labels = ", ".join(
+                    tn.rsplit("-", 1)[-1]
+                    for tn, _script, _flag in targets
+                    if tn not in failed_set
+                )
                 return {
                     "ok": True,
                     "message": (
-                        f"Logon task was refused, so {labels} start at logon from the "
-                        "Run key instead."
+                        f"Logon task registered for {ok_labels}; refused for {failed_labels}, "
+                        "which start at logon from the Run key instead."
                     ),
                 }
             return {
@@ -2165,7 +2644,7 @@ class AvatarControlApi:
             from auto_resume import is_auto_resume_enabled
             return is_auto_resume_enabled()
         except Exception:
-            return True
+            return False
 
     def toggle_auto_resume(self, enable: bool) -> dict:
         try:
@@ -2186,7 +2665,7 @@ class AvatarControlApi:
         ensure_dirs()
         flag = LANE_DIR / "strict_proxy.flag"
         if enable:
-            flag.write_text("1\n", encoding="utf-8")
+            atomic_write_text(flag, "1\n", encoding="utf-8")
             return {"ok": True, "message": "Strict fail-closed mode enabled: requests fail when the configured egress is unavailable."}
         flag.unlink(missing_ok=True)
         return {"ok": True, "message": "Resilient fallback enabled: when WARP drops, requests fall back to a direct connection instead of returning 503."}
@@ -2270,8 +2749,9 @@ class AvatarControlApi:
 
     def reroll_edge(self) -> dict:
         ensure_dirs()
-        (LANE_DIR / "edge_override.txt").write_text("auto\n", encoding="utf-8")
-        (LANE_DIR / "edge_reroll").write_text(str(time.time()), encoding="utf-8")
+        with file_lock(_edge_override_lock_path()):
+            atomic_write_text(LANE_DIR / "edge_override.txt", "auto\n", encoding="utf-8")
+            atomic_write_text(LANE_DIR / "edge_reroll", str(time.time()), encoding="utf-8")
         time.sleep(1.7)
         edge = ""
         if (LANE_DIR / "last_edge.txt").is_file():
@@ -2280,8 +2760,9 @@ class AvatarControlApi:
 
     def set_edge_override(self, edge: str) -> dict:
         ensure_dirs()
-        clean = edge.strip() or "auto"
-        (LANE_DIR / "edge_override.txt").write_text(clean + "\n", encoding="utf-8")
+        clean = (edge or "").strip() or "auto"
+        with file_lock(_edge_override_lock_path()):
+            atomic_write_text(LANE_DIR / "edge_override.txt", clean + "\n", encoding="utf-8")
         time.sleep(1.6)
         return {"ok": True, "message": f"Edge pinning set to: {clean}"}
 
@@ -2328,82 +2809,119 @@ class AvatarControlApi:
 
     def deep_reset_identity(self) -> dict:
         """Deep clean transient caches & rotate network identity without touching user chats/sessions."""
-        import shutil, tempfile
+        if not self._acquire_action_lock(blocking=False):
+            return {"ok": False, "message": "Another rotation or setup action is already running."}
+        try:
+            import shutil, tempfile
 
-        cleared: list[str] = []
+            cleared: list[str] = []
 
-        # Clear transient client caches only (never touch opencode.db or user chat sessions!)
-        base_dir = Path.home() / ".local" / "share" / "opencode"
-        if base_dir.is_dir():
-            for item_name in ("olliecode-fingerprint.json",):
-                target = base_dir / item_name
-                if target.is_file():
+            # Clear transient client caches only (never touch opencode.db or user chat sessions!)
+            base_dir = Path.home() / ".local" / "share" / "opencode"
+            if base_dir.is_dir():
+                for item_name in ("olliecode-fingerprint.json",):
+                    target = base_dir / item_name
+                    if target.is_file():
+                        try:
+                            target.unlink(missing_ok=True)
+                            cleared.append(item_name)
+                        except Exception:
+                            pass
+
+            for extra_cache in [
+                Path.home() / ".cache" / "opencode",
+                Path.home() / ".local" / "state" / "opencode",
+                Path(os.environ.get("LOCALAPPDATA", "")) / "opencode" / "cache" if os.environ.get("LOCALAPPDATA") else None,
+                Path(tempfile.gettempdir()) / "opencode",
+            ]:
+                if extra_cache and extra_cache.is_dir():
                     try:
-                        target.unlink(missing_ok=True)
-                        cleared.append(item_name)
+                        shutil.rmtree(extra_cache, ignore_errors=True)
+                        cleared.append(extra_cache.name)
                     except Exception:
                         pass
 
-        for extra_cache in [
-            Path.home() / ".cache" / "opencode",
-            Path.home() / ".local" / "state" / "opencode",
-            Path(os.environ.get("LOCALAPPDATA", "")) / "opencode" / "cache" if os.environ.get("LOCALAPPDATA") else None,
-            Path(tempfile.gettempdir()) / "opencode",
-        ]:
-            if extra_cache and extra_cache.is_dir():
-                try:
-                    shutil.rmtree(extra_cache, ignore_errors=True)
-                    cleared.append(extra_cache.name)
-                except Exception:
-                    pass
+            # Clear client-side rate limit lockouts from drafts.sqlite
+            fl_cleared = clear_opencode_free_limit()
+            if fl_cleared > 0:
+                cleared.append(f"{fl_cleared} limit entries")
 
-        # Clear client-side rate limit lockouts from drafts.sqlite
-        fl_cleared = clear_opencode_free_limit()
-        if fl_cleared > 0:
-            cleared.append(f"{fl_cleared} limit entries")
-
-        # Clear guard blacklist and reset edge override
-        self.clear_blacklist()
-        self.set_edge_override("auto")
-
-        rot_msg = ""
-        try:
-            from proxy_chain import get_egress_config
-            mode = get_egress_config().get("mode", "warp")
-            if mode == "tor":
-                from tor_manager import rotate_tor_circuit
-                _, rot_msg = rotate_tor_circuit()
-            elif mode == "custom":
-                from proxy_chain import rotate_custom_proxy
-                _, rot_msg = rotate_custom_proxy()
-            else:
-                from ouc_common import find_warp_cli, hop_once
-                wbin = find_warp_cli()
-                if wbin:
-                    with keeper_pause_ctx("avatar-ui-deep-reset", seconds=300):
-                        new_ip = hop_once(wbin, previous=self._egress_v6)
-                    rot_msg = (
-                        f"Rotated WARP IP: {new_ip}"
-                        if new_ip
-                        else "WARP reconnect failed"
+            # Clear guard blacklist and reset edge override
+            cleanup_errors: list[str] = []
+            try:
+                bl_res = self.clear_blacklist()
+                if not isinstance(bl_res, dict) or not bl_res.get("ok", False):
+                    cleanup_errors.append(
+                        f"blacklist: {(bl_res or {}).get('message', 'failed') if isinstance(bl_res, dict) else 'failed'}"
                     )
-        except Exception as exc:
-            rot_msg = f"Rotation note: {exc}"
+            except Exception as exc:
+                cleanup_errors.append(f"blacklist: {exc}")
+            try:
+                edge_res = self.set_edge_override("auto")
+                if not isinstance(edge_res, dict) or not edge_res.get("ok", False):
+                    cleanup_errors.append(
+                        f"edge override: {(edge_res or {}).get('message', 'failed') if isinstance(edge_res, dict) else 'failed'}"
+                    )
+            except Exception as exc:
+                cleanup_errors.append(f"edge override: {exc}")
 
-        return {
-            "ok": True,
-            "message": f"Deep reset complete. Cleared cache: {', '.join(cleared) or 'clean'}. Sessions preserved. {rot_msg}",
-        }
+            rot_ok = False
+            rot_msg = ""
+            try:
+                from proxy_chain import get_egress_config
+                mode = get_egress_config().get("mode", "warp")
+                if mode == "tor":
+                    from tor_manager import rotate_tor_circuit
+                    rot_ok, rot_msg = rotate_tor_circuit()
+                    rot_ok = bool(rot_ok)
+                elif mode == "custom":
+                    from proxy_chain import rotate_custom_proxy
+                    rot_ok, rot_msg = rotate_custom_proxy()
+                    rot_ok = bool(rot_ok)
+                else:
+                    wbin = find_warp_cli()
+                    if wbin:
+                        with keeper_pause_ctx("avatar-ui-deep-reset", seconds=300):
+                            new_ip = hop_once(wbin, previous=getattr(self, "_egress_v6", ""))
+                        if new_ip:
+                            rot_ok = True
+                            rot_msg = f"Rotated WARP IP: {new_ip}"
+                        else:
+                            rot_msg = "WARP reconnect failed"
+                    else:
+                        rot_msg = "warp-cli.exe not found"
+            except Exception as exc:
+                rot_ok = False
+                rot_msg = f"Rotation failed: {exc}"
+
+            base = (
+                f"Deep reset {'complete' if rot_ok else 'finished with rotation failure'}. "
+                f"Cleared cache: {', '.join(cleared) or 'clean'}. Sessions preserved."
+            )
+            if cleanup_errors:
+                base += f" Cleanup warnings: {'; '.join(cleanup_errors)}."
+            return {
+                "ok": bool(rot_ok and not cleanup_errors),
+                "message": f"{base} {rot_msg}".strip(),
+            }
+        finally:
+            self._release_action_lock()
 
     def clear_blacklist(self) -> dict:
-        if not GUARD_STATE_FILE.is_file():
-            return {"ok": True, "message": "Blacklist already empty."}
-        try:
-            st = json.loads(GUARD_STATE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            st = {}
-        st["blacklist"] = []
-        GUARD_STATE_FILE.write_text(json.dumps(st), encoding="utf-8")
+        with file_lock(_guard_state_lock_path()):
+            if not GUARD_STATE_FILE.is_file():
+                return {"ok": True, "message": "Blacklist already empty."}
+            try:
+                st = json.loads(GUARD_STATE_FILE.read_text(encoding="utf-8"))
+                if not isinstance(st, dict):
+                    st = {}
+            except Exception:
+                st = {}
+            st["blacklist"] = []
+            try:
+                atomic_write_text(GUARD_STATE_FILE, json.dumps(st), encoding="utf-8")
+            except Exception as exc:
+                return {"ok": False, "message": f"Could not clear blacklist: {exc}"}
         return {"ok": True, "message": "Cleared /64 blacklist."}
 
     def get_diagnostics(self) -> dict:
@@ -2414,25 +2932,37 @@ class AvatarControlApi:
         def _tail(path: Path, lines: int = 15) -> list[str]:
             try:
                 if path.is_file():
-                    return path.read_text(encoding="utf-8", errors="ignore").splitlines()[-lines:]
+                    tail = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-lines:]
+                    return [redact_proxy_credentials(line) for line in tail]
             except Exception:
                 pass
             return []
 
-        egress = get_egress_config()
-        budget = get_relay_budget()
+        def _redact_value(value):
+            if isinstance(value, str):
+                return redact_proxy_credentials(value)
+            if isinstance(value, dict):
+                return {k: _redact_value(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [_redact_value(v) for v in value]
+            return value
+
+        egress = _redact_value(get_egress_config())
+        budget = _redact_value(get_relay_budget())
         snapshot = {
             "egress_mode": egress.get("mode"),
+            "egress": egress,
             "service_proxy_port_open": _port_open(SERVICE_PROXY_PORT),
             "relay_port_open": _port_open(RELAY_PORT),
             "desktop_path": find_opencode_desktop(),
             "cli_path": find_opencode_cli(),
             "relay_budget": budget,
-            "edge_health": _edge_health_summary(),
+            "edge_health": _redact_value(_edge_health_summary()),
             "keeper_log_tail": _tail(KEEPER_LOG_FILE),
             "guard_log_tail": _tail(GUARD_LOG_FILE),
         }
-        return {"ok": True, "text": json.dumps(snapshot, indent=2)}
+        text = redact_proxy_credentials(json.dumps(snapshot, indent=2))
+        return {"ok": True, "text": text}
 
     def _ensure_proxy_ready(self, timeout: float = 5.0) -> bool:
         """Ensure the local service proxy port is listening before launching a client."""
@@ -2570,46 +3100,137 @@ class AvatarControlApi:
         return {"ok": True, "message": "Opened OpenCode CLI terminal via Zen Lane."}
 
     def install_or_repair(self) -> dict:
-        if not self._action_lock.acquire(blocking=False):
+        if not self._acquire_action_lock(blocking=False):
             return {"ok": False, "message": "Another setup action is in progress."}
         try:
             if not find_warp_cli():
                 return {"ok": False, "message": "Cloudflare WARP (warp-cli.exe) not found. Install WARP from https://1.1.1.1/ or run install.bat first."}
             if not find_opencode_cli():
                 return {"ok": False, "message": "OpenCode CLI not found. Install OpenCode from https://opencode.ai or run install.bat first."}
-            _deploy_scripts_and_shims()
-            _update_user_path(True)
-            self.toggle_autostart(True)
-            self.toggle_worker("keeper", True)
-            self.toggle_worker("guard", True)
-            self.warp_connect()
-            self.toggle_desktop_service_proxy(True)
-            self._refresh_egress_async(force=True)
+            failures: list[str] = []
+
+            def _step_result(label: str, fn) -> dict:
+                try:
+                    res = fn()
+                except Exception as exc:
+                    failures.append(f"{label}: {exc}")
+                    return {"ok": False, "message": str(exc)}
+                if not isinstance(res, dict) or not res.get("ok", False):
+                    message = res.get("message") if isinstance(res, dict) else "unexpected result"
+                    failures.append(f"{label}: {message or 'failed'}")
+                    return res if isinstance(res, dict) else {"ok": False, "message": str(res)}
+                return res
+
+            try:
+                deployed = _deploy_scripts_and_shims()
+                if not isinstance(deployed, dict) or not deployed.get("bin_dir"):
+                    failures.append("script/shim deployment: no shim directory reported")
+            except Exception as exc:
+                failures.append(f"script/shim deployment: {exc}")
+            try:
+                if not _update_user_path(True):
+                    failures.append("PATH update failed")
+            except Exception as exc:
+                failures.append(f"PATH update: {exc}")
+            _step_result("auto-start", lambda: self.toggle_autostart(True))
+            _step_result("keeper start", lambda: self.toggle_worker("keeper", True))
+            _step_result("guard start", lambda: self.toggle_worker("guard", True))
+            _step_result("WARP connect", lambda: self.warp_connect())
+            _step_result("Desktop service", lambda: self.toggle_desktop_service_proxy(True))
+            try:
+                self._refresh_egress_async(force=True)
+            except Exception as exc:
+                failures.append(f"egress refresh: {exc}")
+            if failures:
+                return {
+                    "ok": False,
+                    "message": "Install/repair incomplete: " + "; ".join(failures),
+                    "failed": failures,
+                }
             return {"ok": True, "message": "Installed/repaired shims, PATH, tasks, WARP in the selected scope, and Desktop service."}
         finally:
-            self._action_lock.release()
+            self._release_action_lock()
 
     def uninstall_all(self) -> dict:
-        if not self._action_lock.acquire(blocking=False):
+        if not self._acquire_action_lock(blocking=False):
             return {"ok": False, "message": "Another setup action is in progress."}
         try:
-            self.toggle_autostart(False)
-            self.toggle_worker("guard", False)
-            self.toggle_worker("keeper", False)
-            self.toggle_desktop_service_proxy(False)
+            failures: list[str] = []
+
+            def _step(label: str, fn) -> None:
+                try:
+                    res = fn()
+                except Exception as exc:
+                    failures.append(f"{label}: {exc}")
+                    return
+                if isinstance(res, dict) and not res.get("ok", False):
+                    failures.append(f"{label}: {res.get('message') or 'failed'}")
+
+            # Mark the lane as intentionally stopped before tasks and workers
+            # are torn down so a watchdog tick cannot bring them back.
+            try:
+                atomic_write_text(
+                    WORKERS_OFF_FILE, str(int(time.time())), encoding="ascii"
+                )
+            except Exception as exc:
+                failures.append(f"stop flag: {exc}")
+
+            _step("auto-start removal", lambda: self.toggle_autostart(False))
+            _step("watchdog stop", lambda: self._stop_worker_checked("watchdog"))
+            _step("guard stop", lambda: self.toggle_worker("guard", False))
+            _step("keeper stop", lambda: self.toggle_worker("keeper", False))
+            _step(
+                "service proxy restore",
+                lambda: self.toggle_desktop_service_proxy(False),
+            )
+            # toggle_desktop_service_proxy(False) unwires too; repeat explicitly
+            # so an exception or partial failure above can never leave the
+            # client pointed at a dead relay.
+            try:
+                ok, detail = _unwire_client_provider(force=True)
+                if not ok:
+                    failures.append(f"model provider restore: {detail}")
+            except Exception as exc:
+                failures.append(f"model provider restore: {exc}")
             if is_killswitch_installed():
-                self.toggle_firewall(False)
-            _update_user_path(False)
+                _step("firewall removal", lambda: self.toggle_firewall(False))
+            try:
+                if not _update_user_path(False):
+                    failures.append("PATH cleanup failed")
+            except Exception as exc:
+                failures.append(f"PATH cleanup: {exc}")
             warp = find_warp_cli()
             if warp:
-                run_warp(["disconnect"], warp_bin=warp)
+                try:
+                    rc, msg = run_warp(["disconnect"], warp_bin=warp)
+                    if rc not in (0, None):
+                        failures.append(f"WARP disconnect: {msg or rc}")
+                except Exception as exc:
+                    failures.append(f"WARP disconnect: {exc}")
             if DEST_DIR.is_dir():
                 shutil.rmtree(DEST_DIR, ignore_errors=True)
+                if DEST_DIR.exists():
+                    failures.append(f"could not remove {DEST_DIR}")
             with self._egress_lock:
                 self._egress_v6 = ""
+            if failures:
+                return {
+                    "ok": False,
+                    "message": "Uninstall incomplete: " + "; ".join(failures),
+                }
             return {"ok": True, "message": "Uninstalled background tasks, shims, proxy overrides, and state."}
         finally:
-            self._action_lock.release()
+            self._release_action_lock()
+
+    @staticmethod
+    def _stop_worker_checked(name: str) -> dict:
+        killed, error = _stop_worker_processes(name)
+        if error:
+            return {
+                "ok": False,
+                "message": f"stopped {killed} {name} process(es), but {error}",
+            }
+        return {"ok": True, "message": ""}
 
     def open_logs_folder(self) -> dict:
         ensure_dirs()
@@ -2639,8 +3260,26 @@ class AvatarControlApi:
         return {"ok": True, "message": f"Copied {lines} line{'s' if lines != 1 else ''}."}
 
     def open_external_url(self, url: str) -> dict:
+        if not isinstance(url, str) or not url or url != url.strip():
+            return {"ok": False, "message": "Only https:// links can be opened."}
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+            return {"ok": False, "message": "Only https:// links can be opened."}
         try:
-            webbrowser.open(url)
+            parsed = urllib.parse.urlparse(url)
+        except Exception:
+            return {"ok": False, "message": "Only https:// links can be opened."}
+        if (
+            parsed.scheme.lower() != "https"
+            or not parsed.netloc
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return {"ok": False, "message": "Only https:// links can be opened."}
+        try:
+            opened = webbrowser.open(url)
+            if opened is False:
+                return {"ok": False, "message": "Could not open the link."}
             return {"ok": True, "url": url}
         except Exception as exc:
             return {"ok": False, "message": str(exc)}
@@ -2797,8 +3436,9 @@ def main() -> int:
     # user never has to delete a config to get OpenCode working again.
     _restore_client_provider()
 
+    api_token = secrets.token_hex(24)
     try:
-        html_content = _load_ui_html()
+        html_content = _inject_api_token(_load_ui_html(), api_token)
     except Exception as exc:
         _log_startup_error(exc)
         return 1
@@ -2821,10 +3461,11 @@ def main() -> int:
         pass
 
     api = AvatarControlApi()
+    guarded_api = ApiTokenGuard(api, api_token)
     window = webview.create_window(
         WINDOW_TITLE,
         html=html_content,
-        js_api=api,
+        js_api=guarded_api,
         width=1180,
         height=790,
         min_size=(980, 680),

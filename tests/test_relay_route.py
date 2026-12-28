@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
+import io
 import json
 import socket
 import sys
@@ -69,10 +71,12 @@ class RelayForwardTests(unittest.TestCase):
         self._saved = (
             zen_relay.WALL_FILE,
             zen_relay.RELAY_LOG_FILE,
+            zen_relay.RELAY_BUDGET_FILE,
             zen_relay._tls_socket,
         )
         zen_relay.WALL_FILE = self.dir / "relay_wall.json"
         zen_relay.RELAY_LOG_FILE = self.dir / "relay.log"
+        zen_relay.RELAY_BUDGET_FILE = self.dir / "relay_budget.json"
 
     def tearDown(self) -> None:
         for server in self._servers:
@@ -81,6 +85,7 @@ class RelayForwardTests(unittest.TestCase):
         (
             zen_relay.WALL_FILE,
             zen_relay.RELAY_LOG_FILE,
+            zen_relay.RELAY_BUDGET_FILE,
             zen_relay._tls_socket,
         ) = self._saved
         self.tmp.cleanup()
@@ -228,6 +233,7 @@ class RelayForwardTests(unittest.TestCase):
         self.assertEqual(wall["status"], 429)
         self.assertGreater(wall["ts"], 0)
         self.assertIn("[limit]", self.wait_for(zen_relay.RELAY_LOG_FILE, "[limit]"))
+        self.assertEqual(list(self.dir.glob("*.tmp")), [])
 
     def test_a_dead_lane_answers_with_a_retryable_error(self) -> None:
         zen_relay._tls_socket = mock.Mock(side_effect=ConnectionError("circuit dead"))
@@ -236,6 +242,125 @@ class RelayForwardTests(unittest.TestCase):
 
         self.assertEqual(status, 502)
         self.assertIn(b"RelayError", payload)
+
+    def test_a_truncated_content_length_body_is_logged_and_budgeted(self) -> None:
+        seen: list[bytes] = []
+        reply = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: 10\r\n\r\n"
+            b"short"
+        )
+        zen_relay._tls_socket = lambda: self.dial_upstream(reply, seen)
+        server, port = zen_relay.start_relay_server(0)
+        self._servers.append(server)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            body=b"{}",
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        with self.assertRaises(http.client.IncompleteRead) as caught:
+            resp.read()
+        conn.close()
+
+        self.assertEqual(caught.exception.partial, b"short")
+        log = self.wait_for(zen_relay.RELAY_LOG_FILE, "[stream error:")
+        self.assertIn("IncompleteRead", log)
+        budget = json.loads(self.wait_for(zen_relay.RELAY_BUDGET_FILE))
+        self.assertEqual(budget["requests"], 1)
+        self.assertEqual(budget["last_status"], 200)
+        self.assertEqual(budget["bytes"], 5)
+
+    def test_a_truncated_chunked_stream_is_not_terminated_as_complete(self) -> None:
+        seen: list[bytes] = []
+        reply = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            b"5\r\nhello\r\n"
+        )
+        zen_relay._tls_socket = lambda: self.dial_upstream(reply, seen)
+        server, port = zen_relay.start_relay_server(0)
+        self._servers.append(server)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+        conn.request("POST", "/v1/chat/completions", body=b"{}")
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        with self.assertRaises(http.client.IncompleteRead) as caught:
+            resp.read()
+        conn.close()
+
+        self.assertEqual(caught.exception.partial, b"hello")
+        log = self.wait_for(zen_relay.RELAY_LOG_FILE, "[stream error:")
+        self.assertIn("IncompleteRead", log)
+        budget = json.loads(self.wait_for(zen_relay.RELAY_BUDGET_FILE))
+        self.assertEqual(budget["requests"], 1)
+        self.assertEqual(budget["last_status"], 200)
+        self.assertEqual(budget["bytes"], 5)
+
+
+class _ShortReader:
+    """Returns at most ``cap`` bytes per read, like a fragmented socket."""
+
+    def __init__(self, data: bytes, cap: int = 2) -> None:
+        self._buf = io.BytesIO(data)
+        self._cap = cap
+
+    def read(self, size: int = -1) -> bytes:
+        if size < 0:
+            size = self._cap
+        return self._buf.read(min(size, self._cap))
+
+    def readline(self, size: int = -1) -> bytes:
+        return self._buf.readline(size)
+
+
+class RequestBodyReadingTests(unittest.TestCase):
+    def handler(self, body: bytes, headers: dict[str, str], cap: int = 2):
+        handler = object.__new__(zen_relay._Handler)
+        handler.rfile = _ShortReader(body, cap=cap)
+        handler.headers = headers
+        return handler
+
+    def test_content_length_body_survives_short_reads(self) -> None:
+        handler = self.handler(b"abcdefghij", {"Content-Length": "10"}, cap=3)
+        self.assertEqual(handler._read_body(), b"abcdefghij")
+
+    def test_content_length_body_truncation_is_rejected(self) -> None:
+        handler = self.handler(b"abc", {"Content-Length": "10"}, cap=2)
+        with self.assertRaises(ValueError) as caught:
+            handler._read_body()
+        self.assertIn("truncated", str(caught.exception))
+
+    def test_chunked_body_survives_short_reads(self) -> None:
+        wire = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        handler = self.handler(wire, {"Transfer-Encoding": "chunked"}, cap=2)
+        self.assertEqual(handler._read_body(), b"hello world")
+
+    def test_chunked_body_truncation_is_rejected(self) -> None:
+        wire = b"5\r\nhel"
+        handler = self.handler(wire, {"Transfer-Encoding": "chunked"}, cap=1)
+        with self.assertRaises(ValueError) as caught:
+            handler._read_body()
+        self.assertIn("truncated", str(caught.exception))
+
+    def test_chunked_body_requires_crlf_terminator(self) -> None:
+        wire = b"5\r\nhelloXX0\r\n\r\n"
+        handler = self.handler(wire, {"Transfer-Encoding": "chunked"}, cap=5)
+        with self.assertRaises(ValueError) as caught:
+            handler._read_body()
+        self.assertIn("malformed chunk terminator", str(caught.exception))
+
+    def test_chunked_body_rejects_missing_final_crlf(self) -> None:
+        wire = b"5\r\nhello\r\n"
+        handler = self.handler(wire, {"Transfer-Encoding": "chunked"}, cap=5)
+        with self.assertRaises(ValueError) as caught:
+            handler._read_body()
+        self.assertIn("truncated", str(caught.exception))
 
 
 class ClientWiringTests(unittest.TestCase):
@@ -387,6 +512,124 @@ class ClientWiringTests(unittest.TestCase):
 
         self.assertEqual(self.read(), {"provider": {"opencode": {}}})
 
+    def test_config_and_snapshot_are_written_through_atomic_replace(self) -> None:
+        self.file.write_text(json.dumps({"model": "x"}), encoding="utf-8")
+        real_atomic = zen_relay.atomic_write_text
+        calls: list[Path] = []
+
+        def spy(path, text, encoding="utf-8"):
+            calls.append(Path(path))
+            real_atomic(path, text, encoding=encoding)
+
+        with mock.patch.object(zen_relay, "atomic_write_text", side_effect=spy):
+            result = zen_relay.wire_client()
+
+        self.assertIn("opencode provider ->", result)
+        self.assertEqual(calls, [self.snapshot, self.file])
+        self.assertEqual(
+            sorted(p.name for p in self.file.parent.iterdir()),
+            ["client_patch.json", "opencode.json"],
+        )
+
+    def test_a_failed_config_replace_keeps_the_old_file_and_no_temp_files(self) -> None:
+        original = json.dumps(
+            {
+                "model": "x",
+                "provider": {"opencode": {"options": {"baseURL": "https://api.example"}}},
+            }
+        )
+        self.file.write_text(original, encoding="utf-8")
+        real_atomic = zen_relay.atomic_write_text
+
+        def fail_on_config(path, text, encoding="utf-8"):
+            if Path(path) == self.file:
+                with mock.patch(
+                    "ouc_common.os.replace", side_effect=OSError("disk full")
+                ):
+                    real_atomic(path, text, encoding=encoding)
+                return
+            real_atomic(path, text, encoding=encoding)
+
+        with mock.patch.object(
+            zen_relay, "atomic_write_text", side_effect=fail_on_config
+        ):
+            result = zen_relay.wire_client()
+
+        self.assertIn("client config could not be written", result)
+        self.assertEqual(self.file.read_text(encoding="utf-8"), original)
+        self.assertEqual(
+            sorted(p.name for p in self.file.parent.iterdir()),
+            ["client_patch.json", "opencode.json"],
+        )
+
+
+class RelayCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.file = base / "opencode.json"
+        self.snapshot = base / "client_patch.json"
+        self._saved = zen_relay.CLIENT_CONFIG_FILE, zen_relay.CLIENT_SNAPSHOT_FILE
+        zen_relay.CLIENT_CONFIG_FILE = self.file
+        zen_relay.CLIENT_SNAPSHOT_FILE = self.snapshot
+
+    def tearDown(self) -> None:
+        zen_relay.CLIENT_CONFIG_FILE, zen_relay.CLIENT_SNAPSHOT_FILE = self._saved
+        self.tmp.cleanup()
+
+    def run_main(self, *args: str) -> tuple[int, str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = zen_relay.main(list(args))
+        return code, buf.getvalue().strip()
+
+    def test_unwire_exits_nonzero_on_a_malformed_config(self) -> None:
+        self.file.write_text("{not json", encoding="utf-8")
+
+        code, out = self.run_main("--unwire")
+
+        self.assertEqual(code, 1)
+        self.assertIn("not valid JSON", out)
+        self.assertEqual(self.file.read_text(encoding="utf-8"), "{not json")
+
+    def test_unwire_exits_zero_when_nothing_was_wired(self) -> None:
+        self.file.write_text(json.dumps({"model": "x"}), encoding="utf-8")
+
+        code, out = self.run_main("--unwire")
+
+        self.assertEqual(code, 0)
+        self.assertIn("never wired", out)
+
+    def test_unwire_exits_zero_and_restores_after_a_wire(self) -> None:
+        self.file.write_text(json.dumps({"model": "x"}), encoding="utf-8")
+        self.assertEqual(self.run_main("--wire")[0], 0)
+        self.assertIn("provider", self.file.read_text(encoding="utf-8"))
+
+        code, out = self.run_main("--unwire")
+
+        self.assertEqual(code, 0)
+        self.assertIn("restored", out)
+        self.assertEqual(
+            json.loads(self.file.read_text(encoding="utf-8")), {"model": "x"}
+        )
+
+    def test_unwire_error_messages_exit_nonzero(self) -> None:
+        for marker in zen_relay._CLIENT_CONFIG_ERROR_MARKERS:
+            with mock.patch.object(
+                zen_relay, "unwire_client", return_value=f"{marker}: boom"
+            ):
+                code, out = self.run_main("--unwire")
+            self.assertEqual(code, 1)
+            self.assertIn("boom", out)
+
+    def test_wire_exits_nonzero_on_a_malformed_config(self) -> None:
+        self.file.write_text("{not json", encoding="utf-8")
+
+        code, out = self.run_main("--wire")
+
+        self.assertEqual(code, 1)
+        self.assertIn("not valid JSON", out)
+
 
 class GuardRelayWallTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -420,6 +663,7 @@ class GuardRelayWallTests(unittest.TestCase):
         self.assertTrue(self.state["wall_pending"])
         self.assertEqual(self.state["wall_seen"], now)
         self.assertEqual(self.state["last_free_wall"], now)
+        self.assertEqual(self.state["wall_generation"], 1)
 
     def test_the_same_wall_is_counted_once(self) -> None:
         now = int(time.time())

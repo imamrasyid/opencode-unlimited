@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterator
@@ -122,6 +123,39 @@ _FALLBACK_OPENCODE_AAAA = (
 )
 
 _IPV6_RE = re.compile(r"\b([0-9a-fA-F:]+:[0-9a-fA-F:]+)\b")
+_PROXY_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@]+)@")
+_PROXY_BARE_USERINFO_RE = re.compile(
+    r"(^|[\s,;=\"'(\[])([^\s@,;=\"'()\[\]/]+:[^\s@,;=\"'()\[\]/]*)@(?=[A-Za-z0-9\[])"
+)
+
+
+def _mask_proxy_userinfo(prefix: str, userinfo: str) -> str:
+    if ":" in userinfo:
+        user = userinfo.split(":", 1)[0]
+        if user:
+            return f"{prefix}{user}:***@"
+    return f"{prefix}***@"
+
+
+def redact_proxy_credentials(text: str) -> str:
+    """Hide inline proxy credentials in display text, logs and diagnostics.
+
+    Covers both URLs (``scheme://user:pass@host``) and pool entries
+    (``user:pass@host:port``) while leaving the host/port readable.
+    """
+    if not isinstance(text, str):
+        return ""
+    if "@" not in text:
+        return text
+    redacted = _PROXY_URL_USERINFO_RE.sub(
+        lambda match: _mask_proxy_userinfo(match.group(1), match.group(2)), text
+    )
+
+    def _bare(match: re.Match[str]) -> str:
+        separator, userinfo = match.group(1), match.group(2)
+        return separator + _mask_proxy_userinfo("", userinfo)
+
+    return _PROXY_BARE_USERINFO_RE.sub(_bare, redacted)
 
 
 def service_proxy_wired(port: int | None = None) -> bool:
@@ -895,37 +929,107 @@ def normalize_v6_64(addr: str) -> str:
         return ""
 
 
+def _pause_lock_path() -> Path:
+    """Lock file derived at call time so tests can redirect PAUSE_FILE."""
+    return Path(str(PAUSE_FILE) + ".lock")
+
+
+def _pause_payload_token(data: object) -> str | None:
+    if not isinstance(data, dict):
+        return None
+    token = data.get("token")
+    return str(token) if isinstance(token, str) and token else None
+
+
 def is_keeper_paused() -> bool:
     """Check if zen-guard or zen-hop currently holds a valid pause lock."""
     if not PAUSE_FILE.is_file():
         return False
     try:
         data = json.loads(PAUSE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
         until = float(data.get("until", 0))
         if time.time() < until:
             return True
-        PAUSE_FILE.unlink(missing_ok=True)
+        token = _pause_payload_token(data)
+    except Exception:
+        return False
+    # Clean up an expired file only when the same owner is still there. The
+    # short timeout avoids blocking a request behind an active rotation.
+    try:
+        with file_lock(_pause_lock_path(), timeout=0.05):
+            current = json.loads(PAUSE_FILE.read_text(encoding="utf-8"))
+            if (
+                isinstance(current, dict)
+                and _pause_payload_token(current) == token
+                and current.get("until") == data.get("until")
+            ):
+                PAUSE_FILE.unlink(missing_ok=True)
     except Exception:
         pass
     return False
 
 
+_PAUSE_CTX_STATE = threading.local()
+
+
 @contextlib.contextmanager
 def keeper_pause_ctx(reason: str, seconds: int = 180) -> Iterator[None]:
-    """Temporarily pause warp-keeper ticks while rotating WARP registration."""
+    """Temporarily pause warp-keeper ticks while rotating WARP registration.
+
+    Rotations are serialized across threads and processes with a shared file
+    lock, and the pause file records a per-rotation token so cleanup never
+    removes a pause owned by another caller. Nested calls on the same thread
+    share the outer ownership so the pause stays in place until the outermost
+    rotation finishes.
+    """
     ensure_dirs()
-    payload = {"until": time.time() + seconds, "reason": reason, "pid": os.getpid()}
-    try:
-        PAUSE_FILE.write_text(json.dumps(payload), encoding="utf-8")
-    except Exception:
-        pass
-    try:
-        yield
-    finally:
+    lock_path = _pause_lock_path()
+    lock_key = os.path.normcase(os.path.abspath(str(lock_path)))
+    timeout = max(FILE_LOCK_TIMEOUT, float(seconds) + 30.0)
+    with file_lock(lock_path, timeout=timeout):
+        states = getattr(_PAUSE_CTX_STATE, "states", None)
+        if states is None:
+            states = {}
+            _PAUSE_CTX_STATE.states = states
+        state = states.get(lock_key)
+        if state is None:
+            token = uuid.uuid4().hex
+            payload = {
+                "until": time.time() + seconds,
+                "reason": reason,
+                "pid": os.getpid(),
+                "token": token,
+            }
+            try:
+                atomic_write_text(PAUSE_FILE, json.dumps(payload), encoding="utf-8")
+            except Exception:
+                token = None
+            state = [1, token]
+            states[lock_key] = state
+        else:
+            state[0] += 1
         try:
-            PAUSE_FILE.unlink(missing_ok=True)
-        except Exception:
-            pass
+            yield
+        finally:
+            state[0] -= 1
+            if state[0] <= 0:
+                states.pop(lock_key, None)
+                token = state[1]
+                if token is not None:
+                    try:
+                        data = json.loads(PAUSE_FILE.read_text(encoding="utf-8"))
+                        if (
+                            isinstance(data, dict)
+                            and _pause_payload_token(data) == token
+                            and data.get("pid") == os.getpid()
+                        ):
+                            PAUSE_FILE.unlink(missing_ok=True)
+                    except FileNotFoundError:
+                        pass
+                    except Exception:
+                        pass
 
 
 def acquire_mutex(name: str) -> int | None:
@@ -999,21 +1103,213 @@ def is_admin() -> bool:
         return False
 
 
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Write a whole file through a same-directory temp file and replace.
+
+    A crash or a second reader never sees a half-written state/config file:
+    either the old content is still there or the complete new content is.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp = Path(tmp_name)
+    try:
+        try:
+            fh = os.fdopen(fd, "w", encoding=encoding, newline="")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+_FILE_LOCKS: dict[str, threading.RLock] = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_LOCK_DEPTH = threading.local()
+FILE_LOCK_TIMEOUT = 120.0
+
+
+@contextlib.contextmanager
+def file_lock(path: Path, timeout: float | None = None) -> Iterator[None]:
+    """Serialize read-modify-write work across threads and processes.
+
+    ``path`` is the lock file itself, normally a sibling of the state/config
+    file it protects. The lock is reentrant on the same thread and process, so
+    nested callers do not deadlock themselves.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _FILE_LOCKS_GUARD:
+        thread_lock = _FILE_LOCKS.get(key)
+        if thread_lock is None:
+            thread_lock = threading.RLock()
+            _FILE_LOCKS[key] = thread_lock
+    with thread_lock:
+        depths = getattr(_FILE_LOCK_DEPTH, "depths", None)
+        if depths is None:
+            depths = {}
+            _FILE_LOCK_DEPTH.depths = depths
+        depth = int(depths.get(key, 0))
+        if depth > 0:
+            depths[key] = depth + 1
+            try:
+                yield
+            finally:
+                depths[key] = depth
+            return
+        handle = None
+        locked = False
+        try:
+            handle = path.open("a+b")
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(b"\0")
+                    handle.flush()
+                deadline = time.monotonic() + (
+                    FILE_LOCK_TIMEOUT if timeout is None else timeout
+                )
+                while True:
+                    try:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"timed out waiting for lock: {path}")
+                        time.sleep(0.02)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                locked = True
+            depths[key] = 1
+            try:
+                yield
+            finally:
+                depths[key] = 0
+        finally:
+            if handle is not None:
+                try:
+                    if locked:
+                        if sys.platform == "win32":
+                            import msvcrt
+
+                            handle.seek(0)
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+
+
+_LOG_LOCKS: dict[str, threading.RLock] = {}
+_LOG_LOCKS_GUARD = threading.Lock()
+
+
+def _thread_log_lock(path: Path) -> threading.RLock:
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _LOG_LOCKS_GUARD:
+        lock = _LOG_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LOG_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def _append_log_guard(path: Path) -> Iterator[None]:
+    """Serialize rotation + append across threads and worker processes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _thread_log_lock(path):
+        lock_path = path.with_name(path.name + ".lock")
+        handle = None
+        locked = False
+        try:
+            handle = lock_path.open("a+b")
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    if handle.seek(0, os.SEEK_END) == 0:
+                        handle.write(b"\0")
+                        handle.flush()
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                    locked = True
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                    locked = True
+            except Exception:
+                locked = False
+            yield
+        finally:
+            if handle is not None:
+                if locked:
+                    try:
+                        if sys.platform == "win32":
+                            import msvcrt
+
+                            handle.seek(0)
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+
+
 def append_log(path: Path, message: str, max_bytes: int = 1_048_576) -> None:
     """Append timestamped log line with simple single-backup rotation."""
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        if path.is_file() and path.stat().st_size > max_bytes:
-            bak = path.with_suffix(path.suffix + ".1")
-            if bak.is_file():
-                bak.unlink()
-            path.rename(bak)
-    except Exception:
-        pass
-    stamp = time.strftime("%m-%d %H:%M:%S")
-    try:
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(f"{stamp} {message}\n")
+        with _append_log_guard(path):
+            try:
+                if path.is_file() and path.stat().st_size > max_bytes:
+                    bak = path.with_suffix(path.suffix + ".1")
+                    if bak.is_file():
+                        bak.unlink()
+                    path.rename(bak)
+            except Exception:
+                pass
+            stamp = time.strftime("%m-%d %H:%M:%S")
+            try:
+                with path.open("a", encoding="utf-8") as fh:
+                    fh.write(f"{stamp} {message}\n")
+            except Exception:
+                pass
     except Exception:
         pass
 

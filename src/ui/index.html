@@ -1483,7 +1483,7 @@
           <button id="btnOpenFolder" class="btn"
                   data-tip-title="Open data and logs folder"
                   data-tip-body="Opens %LOCALAPPDATA%\opencode-unlimited in Explorer so you can inspect scripts, guard state and logs directly.">Open data folder</button>
-          <button id="btnCopyDiag" class="btn"
+          <button id="btnCopyDiagMenu" class="btn"
                   data-tip-title="Copy diagnostics report"
                   data-tip-body="Copies a full JSON snapshot of the current state to the clipboard for troubleshooting.">Copy diagnostics</button>
           <div class="menu-sep"></div>
@@ -1532,6 +1532,21 @@
   function setTag(el, text, cls) {
     el.textContent = text;
     el.className = "tag" + (cls ? " " + cls : "");
+  }
+
+  // Hide inline proxy credentials (user:pass@host) in labels and logs while
+  // keeping host/port visible for troubleshooting.
+  function redactProxy(text) {
+    const value = text == null ? "" : String(text);
+    if (!value.includes("@")) return value;
+    const mask = (prefix, userinfo) => {
+      const idx = userinfo.indexOf(":");
+      if (idx > 0) return prefix + userinfo.slice(0, idx) + ":***@";
+      return prefix + "***@";
+    };
+    return value
+      .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)([^\s/@]+)@/g, (m, scheme, userinfo) => mask(scheme, userinfo))
+      .replace(/(^|[\s,;="'(\[])([^\s@,;="'()\[\]\/]+:[^\s@,;="'()\[\]\/]*)@(?=[A-Za-z0-9\[])/g, (m, sep, userinfo) => sep + mask("", userinfo));
   }
 
   function formatTime(epoch) {
@@ -1704,7 +1719,7 @@
     const card1Label = $("cardEgressLabel");
     if (egressMode === "custom") {
       if (card1Label) card1Label.textContent = "Custom Proxy Egress";
-      $("egressPrefix").textContent = state.egress.custom_current_node || state.egress.custom_proxy || "127.0.0.1:10808";
+      $("egressPrefix").textContent = redactProxy(state.egress.custom_current_node || state.egress.custom_proxy_display || state.egress.custom_proxy || "127.0.0.1:10808");
       $("egressFull").textContent = egressIp ? `Exit IP: ${egressIp}` : "Routing through local proxy pool";
       setTag($("egressTag"), "Proxy Active", "ok");
     } else if (egressMode === "tor") {
@@ -1743,7 +1758,7 @@
     const card2Label = $("cardAdapterLabel");
     if (egressMode === "custom") {
       if (card2Label) card2Label.textContent = "Proxy Node Details";
-      $("adapterV6").textContent = state.egress.custom_proxy || "127.0.0.1:10808";
+      $("adapterV6").textContent = redactProxy(state.egress.custom_proxy_display || state.egress.custom_proxy || "127.0.0.1:10808");
       setTag($("warpModeTag"), (state.egress.custom_type || "SOCKS5").toUpperCase(), "ok");
       $("adapterSub").textContent = `Pool: ${state.egress.custom_pool_count || 1} node(s) • Auto-cycle on rate limit`;
     } else if (egressMode === "tor") {
@@ -1894,7 +1909,7 @@
     } else if (curMode === "custom") {
       badge.textContent = "Custom Proxy";
       badge.className = "tag ok";
-      desc.textContent = `Routing via ${(eg.custom_type || "SOCKS5").toUpperCase()} -> ${eg.custom_proxy || "127.0.0.1:10808"}`;
+      desc.textContent = `Routing via ${(eg.custom_type || "SOCKS5").toUpperCase()} -> ${redactProxy(eg.custom_proxy_display || eg.custom_proxy || "127.0.0.1:10808")}`;
     } else if (curMode === "clean") {
       badge.textContent = "Clean Endpoint";
       badge.className = "tag ok";
@@ -1929,14 +1944,14 @@
     }
     $("btnTorToggleService").textContent = eg.tor_running ? "Stop Tor Daemon" : "Start Tor Daemon";
 
-    // Custom proxy inputs
-    if (!$("txtProxyAddr").dataset.userEdited && eg.custom_proxy) {
-      $("txtProxyAddr").value = eg.custom_proxy;
+    // Custom proxy inputs (display value is credential-redacted by backend)
+    if (!$("txtProxyAddr").dataset.userEdited && eg.custom_proxy_display) {
+      $("txtProxyAddr").value = eg.custom_proxy_display;
       $("selProxyType").value = eg.custom_type || "socks5";
     }
     if ($("customPoolStatus")) {
       if (eg.custom_pool_count > 1) {
-        $("customPoolStatus").textContent = `Pool: ${eg.custom_pool_count} nodes configured | Active: ${eg.custom_current_node}`;
+        $("customPoolStatus").textContent = `Pool: ${eg.custom_pool_count} nodes configured | Active: ${redactProxy(eg.custom_current_node)}`;
       } else {
         $("customPoolStatus").textContent = "Single proxy mode. Paste multiple proxies (comma-separated) to enable auto-cycling.";
       }
@@ -1984,7 +1999,7 @@
     try {
       const res = await fn();
       if (res && res.message) showToast(res.message);
-      await refresh(false);
+      await refresh(true);
       return res;
     } catch (err) {
       showToast("Error: " + err);
@@ -2136,7 +2151,12 @@
     window.pywebview.api.test_clean_endpoints().then(res => {
       if (res && res.endpoints) {
         const lines = res.endpoints.map(r => `${r.endpoint} -> ${r.latency ? r.latency + 'ms' : 'TIMEOUT / BLOCKED'}`);
-        $("cleanPingResult").innerHTML = lines.join("<br/>");
+        const box = $("cleanPingResult");
+        box.textContent = "";
+        lines.forEach((line, i) => {
+          if (i) box.appendChild(document.createElement("br"));
+          box.appendChild(document.createTextNode(line));
+        });
       } else {
         $("cleanPingResult").textContent = (res && res.message) || "Test completed.";
       }
@@ -2144,14 +2164,36 @@
   };
   $("btnLaunchDesktop").onclick = () => { triggerFastPoll(6000); runAction("btnLaunchDesktop", () => window.pywebview.api.launch_desktop(), "Launching..."); };
   $("btnLaunchCli").onclick = () => { triggerFastPoll(6000); runAction("btnLaunchCli", () => window.pywebview.api.launch_cli(), "Opening..."); };
-  $("btnCopyDiag").onclick = () => runAction("btnCopyDiag", async () => {
-    const res = await window.pywebview.api.get_diagnostics();
-    if (res && res.ok && res.text && navigator.clipboard) {
-      await navigator.clipboard.writeText(res.text);
-      return { ok: true, message: "Diagnostics copied to clipboard." };
+  async function copyWithFallback(text, okMessage) {
+    if (!text) return { ok: false, message: "Nothing to copy yet." };
+    try {
+      if (window.pywebview && window.pywebview.api && window.pywebview.api.copy_text) {
+        const r = await window.pywebview.api.copy_text(text);
+        if (r && r.ok) return { ok: true, message: r.message || okMessage };
+      }
+    } catch (err) {
+      // Older builds have no copy_text bridge; fall through to the browser API.
     }
-    return res || { ok: false, message: "Could not collect diagnostics." };
-  }, "Collecting...");
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return { ok: true, message: okMessage };
+      }
+    } catch (err) {
+      // Fall through to the error below.
+    }
+    return { ok: false, message: "This window blocks clipboard writes." };
+  }
+  async function copyDiagnostics() {
+    const res = await window.pywebview.api.get_diagnostics();
+    if (!res || !res.ok || !res.text) {
+      return res || { ok: false, message: "Could not collect diagnostics." };
+    }
+    return copyWithFallback(res.text, "Diagnostics copied to clipboard.");
+  }
+  const copyDiagHandler = () => runAction("btnCopyDiag", copyDiagnostics, "Collecting...");
+  $("btnCopyDiag").onclick = copyDiagHandler;
+  if ($("btnCopyDiagMenu")) $("btnCopyDiagMenu").onclick = copyDiagHandler;
   $("btnHop").onclick = () => { triggerFastPoll(8000); runAction("btnHop", () => window.pywebview.api.hop_now(), "Rotating egress..."); };
   $("btnWarpToggle").onclick = () => {
     triggerFastPoll(6000);
@@ -2222,7 +2264,6 @@
     }
   };
   $("btnOpenFolder").onclick = () => window.pywebview.api.open_logs_folder();
-  $("btnCopyDiag").onclick = () => state && window.pywebview.api.copy_text(JSON.stringify(state, null, 2)).then((r) => showToast("Copied full diagnostic JSON."));
   $("btnInstallRepair").onclick = () => runAction("btnInstallRepair", () => window.pywebview.api.install_or_repair(), "Repairing...");
   $("btnUninstall").onclick = () => {
     confirmDialog(
@@ -2232,6 +2273,29 @@
     );
   };
 
+  function installApiTokenGuard() {
+    const meta = document.querySelector('meta[name="ouc-api-token"]');
+    const token = meta ? String(meta.getAttribute("content") || "") : "";
+    if (!token) return;
+    const bridge = window.pywebview && window.pywebview.api;
+    if (!bridge || bridge.__oucTokenGuarded) return;
+    Object.keys(bridge).forEach((name) => {
+      const fn = bridge[name];
+      if (typeof fn !== "function") return;
+      bridge[name] = function (...args) {
+        return fn.apply(bridge, [...args, token]);
+      };
+    });
+    try {
+      Object.defineProperty(bridge, "__oucTokenGuarded", {
+        value: true,
+        enumerable: false,
+      });
+    } catch (err) {
+      bridge.__oucTokenGuarded = true;
+    }
+  }
+
   let isPollerStarted = false;
   let _fastPollUntil = 0;
   function triggerFastPoll(durationMs = 6000) {
@@ -2239,16 +2303,18 @@
   }
   function startLifecycle() {
     if (isPollerStarted) return;
+    installApiTokenGuard();
     isPollerStarted = true;
     const tick = async () => {
       await refresh(false);
-      const delay = Date.now() < _fastPollUntil ? 500 : 2500;
+      const delay = Date.now() < _fastPollUntil ? 500 : 5000;
       setTimeout(tick, delay);
     };
-    refresh(true).finally(() => setTimeout(tick, 2500));
+    refresh(true).finally(() => setTimeout(tick, 3000));
   }
 
   // Handle immediate injection, pywebviewready event, and fallback interval
+  window.addEventListener("pywebviewready", installApiTokenGuard);
   if (window.pywebview && window.pywebview.api) {
     startLifecycle();
   } else {

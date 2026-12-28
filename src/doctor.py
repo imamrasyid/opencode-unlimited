@@ -40,7 +40,12 @@ def _warn(msg: str) -> None:
     print(f"  [!]  {msg}")
 
 
+_FAILURE_COUNT = 0
+
+
 def _bad(msg: str) -> None:
+    global _FAILURE_COUNT
+    _FAILURE_COUNT += 1
     print(f"  [X]  {msg}")
 
 
@@ -154,6 +159,8 @@ def _report_edge_pool(lane_dir: Path | str | None = None) -> None:
 
 
 def main() -> int:
+    global _FAILURE_COUNT
+    _FAILURE_COUNT = 0
     # Force UTF-8 output safely on Windows consoles
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -392,6 +399,13 @@ def main() -> int:
         _warn(f"opencode not on PATH - add {BIN_DIR} to User PATH")
 
     print("")
+    if _FAILURE_COUNT:
+        noun = "check" if _FAILURE_COUNT == 1 else "checks"
+        print(
+            f"  {_FAILURE_COUNT} {noun} failed - fix the items marked [X] above."
+        )
+        print("")
+        return 1
     print("  all [OK] = ready. run `opencode` from a fresh terminal.")
     print("")
     return 0

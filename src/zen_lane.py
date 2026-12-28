@@ -51,6 +51,55 @@ def _should_add_standalone(args: list[str]) -> bool:
     return _needs_tunnel(args)
 
 
+def _probe_endpoint(host: str, port: int, socks5: bool = False) -> bool:
+    """Cheap but real reachability probe for a local/remote proxy listener."""
+    try:
+        with socket.create_connection((host, port), timeout=0.8) as sock:
+            if socks5:
+                try:
+                    sock.settimeout(0.8)
+                    sock.sendall(b"\x05\x01\x00")
+                    resp = sock.recv(2)
+                    # 0x00 = no auth accepted, 0xFF = auth methods offered
+                    # (the listener is alive; the proxy itself checks creds).
+                    if len(resp) == 2 and resp[0] == 5 and resp[1] in (0x00, 0xFF):
+                        return True
+                    return False
+                except OSError:
+                    return False
+            return True
+    except OSError:
+        return False
+
+
+def _upstream_ready(mode: str) -> bool:
+    if mode == "tor":
+        try:
+            from tor_manager import get_active_tor_target
+
+            target = get_active_tor_target()
+        except Exception:
+            target = None
+        if target:
+            return _probe_endpoint(str(target[0]), int(target[1]), socks5=True)
+        return any(
+            _probe_endpoint("127.0.0.1", port, socks5=True)
+            for port in (9050, 9150)
+        )
+    if mode == "custom":
+        try:
+            from proxy_chain import get_current_proxy_spec
+
+            spec = get_current_proxy_spec()
+            host = str(spec.get("host") or "127.0.0.1")
+            port = int(spec.get("port") or 10808)
+            proxy_type = str(spec.get("type") or "socks5").lower()
+        except Exception:
+            return False
+        return _probe_endpoint(host, port, socks5=proxy_type == "socks5")
+    return False
+
+
 def _ensure_tunnel_up() -> bool:
     """Ensure the selected upstream lane is reachable, repairing WARP once."""
     mode = "warp"
@@ -64,8 +113,16 @@ def _ensure_tunnel_up() -> bool:
     except Exception:
         pass
 
+    is_strict = os.environ.get("OUC_STRICT_PROXY") == "1" or (
+        LANE_DIR / "strict_proxy.flag"
+    ).is_file()
+
     if mode in ("tor", "custom"):
-        return True
+        if _upstream_ready(mode):
+            return True
+        # Non-strict mode lets zen-proxy fall back to a direct connection; a
+        # strict lane must fail closed instead of silently bypassing Tor/proxy.
+        return not is_strict
 
     def _ready() -> bool:
         if scope == "isolated":
@@ -83,9 +140,6 @@ def _ensure_tunnel_up() -> bool:
     if not warp:
         return True  # zen-proxy provides dual-stack fallback
 
-    is_strict = os.environ.get("OUC_STRICT_PROXY") == "1" or (
-        LANE_DIR / "strict_proxy.flag"
-    ).is_file()
     if not is_strict:
         return True  # zen-proxy keeps requests working via fallback
 

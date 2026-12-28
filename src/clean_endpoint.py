@@ -2,12 +2,39 @@
 
 from __future__ import annotations
 
+import ipaddress
 import platform
 import re
 import socket
 import subprocess
 import time
-from ouc_common import find_warp_cli, run_warp, warp_status
+from ouc_common import find_warp_cli, get_egress_ip, run_warp, warp_status
+
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)"
+    r"(?:\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$"
+)
+_ENDPOINT_FORBIDDEN = (
+    "://",
+    "/",
+    "\\",
+    "@",
+    "?",
+    "#",
+    ";",
+    ",",
+    "'",
+    '"',
+    "`",
+    "$",
+    "|",
+    "&",
+    "(",
+    ")",
+    "<",
+    ">",
+    "%",
+)
 
 KNOWN_CLEAN_ENDPOINTS = (
     # Standard Cloudflare WireGuard (Port 2408)
@@ -41,10 +68,70 @@ KNOWN_CLEAN_ENDPOINTS = (
 )
 
 
+def normalize_endpoint(endpoint: str) -> tuple[bool, str]:
+    """Validate a WARP endpoint as ``host:port`` and return its normal form.
+
+    Only an IPv4 address, a bracketed IPv6 address, or a DNS hostname with an
+    explicit TCP/UDP port is accepted. Schemes, paths, credentials, whitespace
+    and shell metacharacters are rejected before anything reaches warp-cli.
+    """
+    if not isinstance(endpoint, str):
+        return False, ""
+    value = endpoint.strip()
+    if not value or len(value) > 260:
+        return False, ""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value):
+        return False, ""
+    if any(token in value for token in _ENDPOINT_FORBIDDEN):
+        return False, ""
+
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            return False, ""
+        host = value[1:end]
+        rest = value[end + 1 :]
+        if not rest.startswith(":"):
+            return False, ""
+        port_text = rest[1:]
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return False, ""
+        normalized_host = f"[{host}]"
+    else:
+        host, sep, port_text = value.rpartition(":")
+        if not sep or not host or not port_text or ":" in host:
+            return False, ""
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            # All-numeric dotted hosts (999.999.999.999) are malformed IPv4
+            # literals, never valid DNS names.
+            if re.fullmatch(r"[0-9.]+", host):
+                return False, ""
+            if not _HOSTNAME_RE.match(host):
+                return False, ""
+        else:
+            if address.version != 4:
+                return False, ""
+        normalized_host = host
+
+    if not re.fullmatch(r"[0-9]{1,5}", port_text):
+        return False, ""
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        return False, ""
+    return True, f"{normalized_host}:{port}"
+
+
 def test_endpoint_latency(endpoint: str, timeout: float = 1.5) -> float | None:
     """Measure round-trip latency to a Cloudflare WireGuard endpoint in milliseconds."""
-    host, _, _ = endpoint.rpartition(":")
-    host = (host or endpoint).strip()
+    valid, normalized = normalize_endpoint(endpoint)
+    if not valid:
+        return None
+    host, _, _ = normalized.rpartition(":")
+    host = host.strip("[]")
     is_win = platform.system().lower() == "windows"
     timeout_ms = max(500, int(timeout * 1000))
     cmd = (
@@ -73,6 +160,12 @@ def test_endpoint_latency(endpoint: str, timeout: float = 1.5) -> float | None:
 
 def set_custom_endpoint(endpoint: str) -> tuple[bool, str]:
     """Force Cloudflare WARP client to connect via a specific endpoint IP:PORT."""
+    valid, endpoint = normalize_endpoint(endpoint)
+    if not valid:
+        return False, (
+            "Invalid WARP endpoint: expected IP-or-host:port "
+            "(for example 162.159.192.1:2408)."
+        )
     warp_bin = find_warp_cli()
     if not warp_bin:
         return False, "Cloudflare warp-cli.exe not found."
@@ -85,7 +178,7 @@ def set_custom_endpoint(endpoint: str) -> tuple[bool, str]:
     except Exception:
         pass
 
-    rc, msg = run_warp(["tunnel", "endpoint", "set", endpoint.strip()], warp_bin=warp_bin)
+    rc, msg = run_warp(["tunnel", "endpoint", "set", endpoint], warp_bin=warp_bin)
     if rc == 0:
         run_warp(["tunnel", "rotate-keys"], warp_bin=warp_bin)
         run_warp(["connect"], warp_bin=warp_bin)
@@ -134,9 +227,58 @@ def reset_custom_endpoint() -> tuple[bool, str]:
     )
 
 
+def _warp_route_healthy(timeout: float = 4.0) -> tuple[bool, str]:
+    """Verify WARP is connected and that the active tunnel actually carries traffic."""
+    mode = "warp"
+    scope = "tun" if platform.system().lower() == "windows" else "isolated"
+    try:
+        from proxy_chain import get_egress_config
+
+        cfg = get_egress_config()
+        mode = str(cfg.get("mode", mode))
+        scope = str(cfg.get("warp_scope", scope))
+    except Exception:
+        pass
+
+    warp_bin = find_warp_cli()
+    if warp_bin:
+        connected, _, raw = warp_status(warp_bin, force=True)
+        low = (raw or "").lower()
+        if not connected or "unable" in low or "mitm" in low:
+            return False, f"WARP is not connected ({raw or 'unknown'})"
+
+    if mode not in ("warp", "clean"):
+        # The WARP tunnel is parked while Tor or a custom proxy carries traffic.
+        return True, ""
+
+    if scope == "isolated":
+        try:
+            from tor_manager import test_socks5_alive
+
+            if not test_socks5_alive(40000, host="127.0.0.1"):
+                return False, "isolated WARP SOCKS proxy 127.0.0.1:40000 is not responding"
+        except Exception as exc:
+            return False, f"isolated WARP probe failed: {exc}"
+        return True, ""
+
+    egress = get_egress_ip(timeout=timeout)
+    if not egress:
+        return False, "no egress response through the WARP tunnel"
+    return True, egress
+
+
 def auto_heal_warp_endpoint(timeout: float = 1.0) -> tuple[bool, str]:
-    """Benchmark clean endpoints concurrently and connect to the fastest available one."""
+    """Benchmark clean endpoints, connect, and verify the tunnel carries traffic."""
     from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        from proxy_chain import get_egress_config
+
+        active_mode = str(get_egress_config().get("mode", "warp"))
+    except Exception:
+        active_mode = "warp"
+    if active_mode not in ("warp", "clean"):
+        return False, "Auto-heal is only available while WARP is the active egress."
 
     results: list[tuple[float, str]] = []
     with ThreadPoolExecutor(max_workers=10) as executor:
@@ -157,8 +299,20 @@ def auto_heal_warp_endpoint(timeout: float = 1.0) -> tuple[bool, str]:
         return False, "No responsive clean endpoints found."
 
     results.sort(key=lambda x: x[0])
-    fastest_lat, fastest_ep = results[0]
-    ok, msg = set_custom_endpoint(fastest_ep)
-    if ok:
-        return True, f"Auto-healed connection using {fastest_ep} ({fastest_lat}ms)"
-    return False, msg
+    failures: list[str] = []
+    # Try the fastest few candidates; an ICMP reply only proves the edge is
+    # reachable, not that WireGuard handshakes and egress actually work.
+    for lat, endpoint in results[:3]:
+        ok, msg = set_custom_endpoint(endpoint)
+        if not ok:
+            failures.append(f"{endpoint}: {msg}")
+            continue
+        healthy, detail = _warp_route_healthy()
+        if healthy:
+            suffix = f", egress {detail}" if detail else ""
+            return True, f"Auto-healed connection using {endpoint} ({lat}ms{suffix})"
+        failures.append(f"{endpoint}: {detail}")
+    return False, (
+        "No clean endpoint passed WARP verification"
+        + (f": {'; '.join(failures[-3:])}" if failures else ".")
+    )

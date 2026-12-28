@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from ouc_common import LANE_DIR, ensure_dirs
+from ouc_common import LANE_DIR, atomic_write_text, ensure_dirs
 from tor_manager import (
     get_active_tor_target,
     open_socks5_tunnel,
@@ -57,6 +57,8 @@ def get_egress_config() -> dict:
     if EGRESS_CONFIG_FILE.is_file():
         try:
             cfg = json.loads(EGRESS_CONFIG_FILE.read_text(encoding="utf-8"))
+            if not isinstance(cfg, dict):
+                raise ValueError("egress config must be a JSON object")
             if "warp_scope" not in cfg:
                 cfg["warp_scope"] = default_scope
             return cfg
@@ -88,9 +90,9 @@ def set_egress_config(
         "custom_proxy": custom_proxy.strip(),
         "custom_type": custom_type.lower().strip(),
     }
-    EGRESS_CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    atomic_write_text(EGRESS_CONFIG_FILE, json.dumps(cfg, indent=2), encoding="utf-8")
     try:
-        (LANE_DIR / "custom_proxy_index.txt").write_text("0", encoding="utf-8")
+        atomic_write_text(PROXY_INDEX_FILE, "0", encoding="utf-8")
     except Exception:
         pass
     return cfg
@@ -123,8 +125,10 @@ def auto_tor_active() -> bool:
 def mark_auto_tor(source: str = "keeper") -> None:
     ensure_dirs()
     try:
-        auto_tor_file().write_text(
-            json.dumps({"at": int(time.time()), "by": source}), encoding="utf-8"
+        atomic_write_text(
+            auto_tor_file(),
+            json.dumps({"at": int(time.time()), "by": source}),
+            encoding="utf-8",
         )
     except OSError:
         pass
@@ -375,13 +379,13 @@ def rotate_custom_proxy() -> tuple[bool, str]:
         if spec.get("type") == "relay":
             ok, msg = _rotate_relay_spec(spec)
             if ok:
-                PROXY_INDEX_FILE.write_text(str(new_idx), encoding="utf-8")
+                atomic_write_text(PROXY_INDEX_FILE, str(new_idx), encoding="utf-8")
                 return True, msg
             failures.append(msg)
             continue
         if step == 0:
             continue
-        PROXY_INDEX_FILE.write_text(str(new_idx), encoding="utf-8")
+        atomic_write_text(PROXY_INDEX_FILE, str(new_idx), encoding="utf-8")
         exit_ip = get_egress_ip(timeout=5.0)
         if exit_ip:
             return True, (
@@ -390,7 +394,7 @@ def rotate_custom_proxy() -> tuple[bool, str]:
             )
         failures.append(f"{spec['host']}:{spec['port']} did not answer")
 
-    PROXY_INDEX_FILE.write_text(str(original), encoding="utf-8")
+    atomic_write_text(PROXY_INDEX_FILE, str(original), encoding="utf-8")
     detail = failures[-1] if failures else "no candidate answered"
     return False, (
         f"Could not rotate away from {current['host']}:{current['port']} "
@@ -413,7 +417,7 @@ def advance_custom_proxy() -> dict:
     idx = _proxy_index(len(specs))
     new_idx = (idx + 1) % len(specs)
     try:
-        PROXY_INDEX_FILE.write_text(str(new_idx), encoding="utf-8")
+        atomic_write_text(PROXY_INDEX_FILE, str(new_idx), encoding="utf-8")
     except Exception:
         pass
     return specs[new_idx]

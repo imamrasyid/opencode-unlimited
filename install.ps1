@@ -26,6 +26,51 @@ function Ok([string]$Msg) { Write-Host "  [OK] $Msg" -ForegroundColor Green }
 function Warn([string]$Msg) { Write-Host "  [!]  $Msg" -ForegroundColor Yellow }
 function Die([string]$Msg) { Write-Host "  [X]  $Msg" -ForegroundColor Red; exit 1 }
 
+function Write-FileTextAtomic([string]$Path, [string]$Text, [System.Text.Encoding]$Encoding) {
+    $Dir = Split-Path -Parent $Path
+    if ($Dir -and -not (Test-Path -LiteralPath $Dir)) {
+        New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    }
+    $Tmp = Join-Path $Dir (".{0}.{1}.tmp" -f (Split-Path -Leaf $Path), ([guid]::NewGuid().ToString("N")))
+    try {
+        [IO.File]::WriteAllText($Tmp, $Text, $Encoding)
+        Move-Item -LiteralPath $Tmp -Destination $Path -Force
+    } finally {
+        if (Test-Path -LiteralPath $Tmp) { Remove-Item -LiteralPath $Tmp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Copy-FileAtomic([string]$Source, [string]$Destination) {
+    $Dir = Split-Path -Parent $Destination
+    if (-not (Test-Path -LiteralPath $Dir)) {
+        New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    }
+    $Tmp = Join-Path $Dir (".{0}.{1}.tmp" -f (Split-Path -Leaf $Destination), ([guid]::NewGuid().ToString("N")))
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Tmp -Force
+        Move-Item -LiteralPath $Tmp -Destination $Destination -Force
+    } finally {
+        if (Test-Path -LiteralPath $Tmp) { Remove-Item -LiteralPath $Tmp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Write-CmdShim([string]$Path, [string]$Content) {
+    if ($Content -match '[^\x00-\x7F]') {
+        $Prefix = "@echo off`r`n"
+        if ($Content.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $Content = $Prefix + "chcp 65001 >nul`r`n" + $Content.Substring($Prefix.Length)
+        }
+        $Enc = New-Object System.Text.UTF8Encoding($false)
+    } else {
+        $Enc = [System.Text.Encoding]::ASCII
+    }
+    Write-FileTextAtomic -Path $Path -Text $Content -Encoding $Enc
+}
+
+function Quote-CmdPath([string]$Value) {
+    return '"' + $Value.Replace('%', '%%') + '"'
+}
+
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p = New-Object Security.Principal.WindowsPrincipal($id)
@@ -100,15 +145,8 @@ if (-not $OcReal) {
     if ($onPath) { $OcReal = $onPath.Source }
 }
 if (-not $OcReal) {
-    Say "opencode CLI not found - running official Windows installer..."
-    try {
-        Invoke-Expression (Invoke-RestMethod -Uri "https://opencode.ai/install.ps1")
-    } catch {
-        Warn "official installer failed: $_"
-    }
-    $OcReal = $OcCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    Die "opencode CLI not found - install OpenCode from https://opencode.ai first, then re-run install.bat."
 }
-if (-not $OcReal) { Die "opencode CLI not found - install OpenCode first (https://opencode.ai)." }
 Ok "opencode found: $OcReal"
 
 # ---------------------------------------------------------------- warp-cli.exe
@@ -139,7 +177,9 @@ Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     ($_.Name -ieq "python.exe" -or $_.Name -ieq "pythonw.exe") -and
     $_.CommandLine -and (
         $_.CommandLine -like "*$Brand*warp_keeper.py*" -or
-        $_.CommandLine -like "*$Brand*zen_guard.py*"
+        $_.CommandLine -like "*$Brand*zen_guard.py*" -or
+        $_.CommandLine -like "*$Brand*ouc_watchdog.py*" -or
+        $_.CommandLine -like "*$Brand*zen_proxy.py*"
     )
 } | ForEach-Object {
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
@@ -147,18 +187,27 @@ Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
 
 # ---------------------------------------------------------------- Copy scripts & create wrappers
 New-Item -ItemType Directory -Force -Path $ScriptsDest, $BinDest | Out-Null
-Copy-Item -Path (Join-Path $RepoWinDir "*.py") -Destination $ScriptsDest -Force
+Get-ChildItem -LiteralPath $RepoWinDir -Filter "*.py" -File | ForEach-Object {
+    Copy-FileAtomic -Source $_.FullName -Destination (Join-Path $ScriptsDest $_.Name)
+}
 
+$PyArg = Quote-CmdPath $PyExe
+$PywArg = Quote-CmdPath $PywExe
+$LaneArg = Quote-CmdPath (Join-Path $ScriptsDest "zen_lane.py")
+$HopArg = Quote-CmdPath (Join-Path $ScriptsDest "zen_hop.py")
+$DoctorArg = Quote-CmdPath (Join-Path $ScriptsDest "doctor.py")
+$KeeperArg = Quote-CmdPath (Join-Path $ScriptsDest "warp_keeper.py")
+$GuardArg = Quote-CmdPath (Join-Path $ScriptsDest "zen_guard.py")
 $Wrappers = @{
-    "opencode.cmd"                  = "@echo off`r`n`"$PyExe`" `"$ScriptsDest\zen_lane.py`" %*`r`nexit /b %ERRORLEVEL%`r`n"
-    "opencode-desktop.cmd"          = "@echo off`r`nstart `"`" `"$PywExe`" `"$ScriptsDest\zen_lane.py`" --ouc-desktop %*`r`n"
-    "opencode-unlimited-hop.cmd"    = "@echo off`r`n`"$PyExe`" `"$ScriptsDest\zen_hop.py`" %*`r`nexit /b %ERRORLEVEL%`r`n"
-    "opencode-unlimited-doctor.cmd" = "@echo off`r`n`"$PyExe`" `"$ScriptsDest\doctor.py`" %*`r`nexit /b %ERRORLEVEL%`r`n"
-    "opencode-unlimited-keeper.cmd" = "@echo off`r`n`"$PyExe`" `"$ScriptsDest\warp_keeper.py`" %*`r`nexit /b %ERRORLEVEL%`r`n"
-    "opencode-unlimited-guard.cmd"  = "@echo off`r`n`"$PyExe`" `"$ScriptsDest\zen_guard.py`" %*`r`nexit /b %ERRORLEVEL%`r`n"
+    "opencode.cmd"                  = "@echo off`r`n$PyArg $LaneArg %*`r`nexit /b %ERRORLEVEL%`r`n"
+    "opencode-desktop.cmd"          = "@echo off`r`nstart `"`" $PywArg $LaneArg --ouc-desktop %*`r`n"
+    "opencode-unlimited-hop.cmd"    = "@echo off`r`n$PyArg $HopArg %*`r`nexit /b %ERRORLEVEL%`r`n"
+    "opencode-unlimited-doctor.cmd" = "@echo off`r`n$PyArg $DoctorArg %*`r`nexit /b %ERRORLEVEL%`r`n"
+    "opencode-unlimited-keeper.cmd" = "@echo off`r`n$PyArg $KeeperArg %*`r`nexit /b %ERRORLEVEL%`r`n"
+    "opencode-unlimited-guard.cmd"  = "@echo off`r`n$PyArg $GuardArg %*`r`nexit /b %ERRORLEVEL%`r`n"
 }
 foreach ($kv in $Wrappers.GetEnumerator()) {
-    Set-Content -Path (Join-Path $BinDest $kv.Key) -Value $kv.Value -Encoding ASCII -NoNewline
+    Write-CmdShim -Path (Join-Path $BinDest $kv.Key) -Content $kv.Value
 }
 Ok "scripts & shims installed in $Dest"
 
@@ -273,6 +322,10 @@ if (-not $SkipWarmCheck) {
 }
 
 # ---------------------------------------------------------------- Background Tasks (Logon + Immediate)
+# A fresh install/repair starts the lane; a leftover stop marker from a manual
+# stop would make the watchdog and dashboard skip recovery.
+Remove-Item -LiteralPath (Join-Path $Dest "lane\workers_off.flag") -ErrorAction SilentlyContinue
+
 function Register-BgTask([string]$TaskName, [string]$ScriptFile, [string]$Desc) {
     $ScriptPath = Join-Path $ScriptsDest $ScriptFile
     $Action = New-ScheduledTaskAction -Execute $PywExe -Argument "`"$ScriptPath`""
@@ -300,8 +353,11 @@ function Register-BgTask([string]$TaskName, [string]$ScriptFile, [string]$Desc) 
     } catch {
         Warn "ScheduledTask $TaskName registration failed ($_); falling back to Run key + direct spawn"
         $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+        if (-not (Test-Path -LiteralPath $RunKey)) {
+            New-Item -Path $RunKey -Force | Out-Null
+        }
         Set-ItemProperty -Path $RunKey -Name $TaskName -Value "`"$PywExe`" `"$ScriptPath`"" -ErrorAction SilentlyContinue
-        Start-Process -FilePath $PywExe -ArgumentList "`"$ScriptPath`"" -WindowStyle Hidden
+        Start-Process -FilePath $PywExe -ArgumentList "`"$ScriptPath`"" -WindowStyle Hidden -ErrorAction SilentlyContinue
         return $false
     }
 }
@@ -309,15 +365,25 @@ function Register-BgTask([string]$TaskName, [string]$ScriptFile, [string]$Desc) 
 $tk1 = Register-BgTask -TaskName $TaskKeeper -ScriptFile "warp_keeper.py" -Desc "Switchback - WARP keeper"
 $tk2 = Register-BgTask -TaskName $TaskGuard  -ScriptFile "zen_guard.py"  -Desc "Switchback - quota wall auto-rotator"
 $tk3 = Register-BgTask -TaskName $TaskWatchdog -ScriptFile "ouc_watchdog.py" -Desc "Switchback - restarts a dead keeper or guard"
-if ($tk1 -and $tk2) {
-    Ok "scheduled background tasks registered & started ($TaskKeeper, $TaskGuard)"
-    # An earlier install may have written HKCU Run values when task
-    # registration was denied. The tasks above cover logon, so those values
-    # would only start a second copy of each worker and make "turn auto-start
-    # off" look broken later.
-    foreach ($rn in @($TaskKeeper, $TaskGuard, $TaskWatchdog)) {
-        Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name $rn -ErrorAction SilentlyContinue
+$RegResults = @(
+    @{ Name = $TaskKeeper; Ok = $tk1 },
+    @{ Name = $TaskGuard; Ok = $tk2 },
+    @{ Name = $TaskWatchdog; Ok = $tk3 }
+)
+# Only remove the Run fallback for tasks that actually registered. A failed
+# task keeps its Run value so logon still starts that worker.
+foreach ($rr in $RegResults) {
+    if ($rr.Ok) {
+        Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name $rr.Name -ErrorAction SilentlyContinue
     }
+}
+$RegisteredTasks = @($RegResults | Where-Object { $_.Ok } | ForEach-Object { $_.Name })
+$FallbackTasks = @($RegResults | Where-Object { -not $_.Ok } | ForEach-Object { $_.Name })
+if ($RegisteredTasks.Count -gt 0) {
+    Ok ("scheduled background tasks registered & started: " + ($RegisteredTasks -join ", "))
+}
+if ($FallbackTasks.Count -gt 0) {
+    Warn ("scheduled task registration failed for " + ($FallbackTasks -join ", ") + "; Run key fallback kept")
 }
 
 # ---------------------------------------------------------------- Wire OpenCode Desktop / background service
@@ -339,41 +405,51 @@ if ($ProxyReady) {
     $ErrorActionPreference = "Continue"
     try {
         # Merge proxy variables into service.json so the background service
-        # keeps every other key (password, model, theme, etc.).
+        # keeps every other key (password, model, theme, etc.). A damaged file
+        # is left untouched instead of being replaced with an empty object.
         $ServiceCfg = Join-Path $env:USERPROFILE ".config\opencode\service.json"
         $cfg = $null
-        if (Test-Path $ServiceCfg) {
-            try { $cfg = Get-Content -Raw -Path $ServiceCfg | ConvertFrom-Json } catch { $cfg = $null }
-        }
-        if (-not $cfg) { $cfg = [pscustomobject]@{} }
-        if (-not $cfg.PSObject.Properties["env"]) {
-            $cfg | Add-Member -NotePropertyName "env" -NotePropertyValue ([pscustomobject]@{})
-        }
-        $EnvValues = @(
-            @("HTTPS_PROXY", $ServiceProxyUrl),
-            @("HTTP_PROXY", $ServiceProxyUrl),
-            @("https_proxy", $ServiceProxyUrl),
-            @("http_proxy", $ServiceProxyUrl),
-            @("NO_PROXY", "127.0.0.1,localhost,::1"),
-            @("no_proxy", "127.0.0.1,localhost,::1")
-        )
-        foreach ($pair in $EnvValues) {
-            $cfg.env | Add-Member -NotePropertyName $pair[0] -NotePropertyValue $pair[1] -Force
-        }
-        New-Item -ItemType Directory -Force -Path (Split-Path $ServiceCfg) | Out-Null
-        [IO.File]::WriteAllText(
-            $ServiceCfg,
-            ($cfg | ConvertTo-Json -Depth 10),
-            (New-Object System.Text.UTF8Encoding($false))
-        )
-
-        $svcStatus = (& $OcReal service status 2>&1 | Out-String)
-        if ($svcStatus -match "http://127\.0\.0\.1") {
-            & $OcReal service restart *> $null
+        $cfgValid = $true
+        if (Test-Path -LiteralPath $ServiceCfg) {
+            try {
+                $rawCfg = Get-Content -LiteralPath $ServiceCfg -Raw -ErrorAction Stop
+                $cfg = $rawCfg | ConvertFrom-Json -ErrorAction Stop
+            } catch {
+                $cfgValid = $false
+                Warn "service.json is not valid JSON; left unchanged"
+            }
+            if ($cfgValid -and ($null -eq $cfg -or $cfg -is [array] -or $cfg -is [string] -or $cfg -is [ValueType])) {
+                $cfgValid = $false
+                Warn "service.json is not a JSON object; left unchanged"
+            }
         } else {
-            & $OcReal service start *> $null
+            $cfg = [pscustomobject]@{}
         }
-        Ok "OpenCode Desktop & background service wired to WARP lane ($ServiceProxyUrl)"
+        if ($cfgValid) {
+            if (-not $cfg.PSObject.Properties["env"] -or $null -eq $cfg.env -or $cfg.env -isnot [pscustomobject]) {
+                $cfg | Add-Member -NotePropertyName "env" -NotePropertyValue ([pscustomobject]@{}) -Force
+            }
+            $EnvValues = @(
+                @("HTTPS_PROXY", $ServiceProxyUrl),
+                @("HTTP_PROXY", $ServiceProxyUrl),
+                @("https_proxy", $ServiceProxyUrl),
+                @("http_proxy", $ServiceProxyUrl),
+                @("NO_PROXY", "127.0.0.1,localhost,::1"),
+                @("no_proxy", "127.0.0.1,localhost,::1")
+            )
+            foreach ($pair in $EnvValues) {
+                $cfg.env | Add-Member -NotePropertyName $pair[0] -NotePropertyValue $pair[1] -Force
+            }
+            Write-FileTextAtomic -Path $ServiceCfg -Text ($cfg | ConvertTo-Json -Depth 10) -Encoding (New-Object System.Text.UTF8Encoding($false))
+
+            $svcStatus = (& $OcReal service status 2>&1 | Out-String)
+            if ($svcStatus -match "http://127\.0\.0\.1") {
+                & $OcReal service restart *> $null
+            } else {
+                & $OcReal service start *> $null
+            }
+            Ok "OpenCode Desktop & background service wired to WARP lane ($ServiceProxyUrl)"
+        }
     } catch {
         Warn "could not configure opencode background service: $_"
     } finally {

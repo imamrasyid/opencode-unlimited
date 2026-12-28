@@ -594,6 +594,133 @@ class EdgePoolCacheTests(unittest.TestCase):
             self.assertTrue(summary["stale"])
             self.assertIsNone(summary["checked_at"])
 
+    def test_runtime_feedback_during_validation_is_merged_not_clobbered(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = Path(tmp)
+            _write_cache(
+                lane,
+                {
+                    "2606:4700::1": _edge_entry(ok=True),
+                    "2606:4700::2": _edge_entry(ok=True),
+                },
+            )
+
+            def fake_validate(addr: str, timeout: float = 0.0) -> dict:
+                if addr == "2606:4700::1":
+                    # Runtime feedback lands while the probes are still running:
+                    # one update to a candidate and one brand-new runtime edge.
+                    self.assertTrue(edge_pool.record_edge_ok(addr, lane, now=1250))
+                    self.assertTrue(
+                        edge_pool.record_edge_ok("2606:4700::5", lane, now=1251)
+                    )
+                return {"ok": True, "status": "HTTP/1.1 200 OK", "colo": "SIN"}
+
+            with mock.patch.object(
+                edge_pool, "fetch_opencode_aaaa_pool", return_value=[]
+            ), mock.patch.object(
+                edge_pool,
+                "_FALLBACK_OPENCODE_AAAA",
+                ("2606:4700::1", "2606:4700::2"),
+            ):
+                result = edge_pool.refresh_pool(
+                    lane,
+                    force=True,
+                    gate=OK_GATE,
+                    validate_fn=fake_validate,
+                    now=1300,
+                )
+
+            self.assertTrue(result["refreshed"])
+            cache = edge_pool.load_cache(lane)
+            self.assertEqual(
+                cache["edges"]["2606:4700::1"]["runtime"]["successes"], 1
+            )
+            self.assertIn("2606:4700::5", cache["edges"])
+            runtime_edge = cache["edges"]["2606:4700::5"]
+            self.assertEqual(runtime_edge["runtime"]["successes"], 1)
+            self.assertEqual(runtime_edge["origins"], ["runtime"])
+            self.assertEqual(runtime_edge["checked_at"], 0)
+            self.assertEqual(cache["checked_at"], 1300)
+
+    def test_gate_closed_during_validation_leaves_cache_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = Path(tmp)
+            _write_cache(lane, {"2606:4700::1": _edge_entry(ok=True)})
+            path = edge_pool.cache_path(lane)
+            before = path.read_bytes()
+            closed = {
+                "ok": False,
+                "reason": "warp_unhealthy",
+                "mode": "warp",
+                "scope": "tun",
+                "local_v6": "",
+            }
+            with mock.patch.object(
+                edge_pool, "health_gate", side_effect=[OK_GATE, closed]
+            ) as gate, mock.patch.object(
+                edge_pool, "fetch_opencode_aaaa_pool", return_value=[]
+            ), mock.patch.object(
+                edge_pool,
+                "_FALLBACK_OPENCODE_AAAA",
+                ("2606:4700::1",),
+            ):
+                result = edge_pool.refresh_pool(
+                    lane,
+                    force=True,
+                    validate_fn=lambda addr, timeout=0.0: {
+                        "ok": False,
+                        "error": "probe failed during outage",
+                    },
+                    now=1300,
+                )
+
+            self.assertEqual(gate.call_count, 2)
+            self.assertFalse(result["refreshed"])
+            self.assertEqual(result["skipped"], "warp_unhealthy")
+            self.assertEqual(result["healthy"], ["2606:4700::1"])
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_stale_validation_does_not_overwrite_a_newer_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = Path(tmp)
+            _write_cache(lane, {"2606:4700::1": _edge_entry(ok=True)})
+
+            def fake_validate(addr: str, timeout: float = 0.0) -> dict:
+                # Simulate another process finishing a validation after this
+                # refresh started but before it commits.
+                _write_cache(
+                    lane,
+                    {
+                        "2606:4700::9": _edge_entry(
+                            ok=True, origins=["discovery"]
+                        )
+                    },
+                    checked_at=1300,
+                )
+                return {"ok": True, "status": "HTTP/1.1 200 OK", "colo": "SIN"}
+
+            with mock.patch.object(
+                edge_pool, "fetch_opencode_aaaa_pool", return_value=[]
+            ), mock.patch.object(
+                edge_pool,
+                "_FALLBACK_OPENCODE_AAAA",
+                ("2606:4700::1",),
+            ):
+                result = edge_pool.refresh_pool(
+                    lane,
+                    force=True,
+                    gate=OK_GATE,
+                    validate_fn=fake_validate,
+                    now=1300,
+                )
+
+            self.assertFalse(result["refreshed"])
+            self.assertEqual(result["skipped"], "superseded")
+            cache = edge_pool.load_cache(lane)
+            self.assertIn("2606:4700::9", cache["edges"])
+            self.assertNotIn("2606:4700::1", cache["edges"])
+            self.assertEqual(cache["checked_at"], 1300)
+
 
 class EdgePoolIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:

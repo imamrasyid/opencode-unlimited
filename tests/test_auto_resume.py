@@ -170,6 +170,47 @@ class AutoResumeTargetTests(unittest.TestCase):
             ["ses_legacy_stuck"],
         )
 
+    def test_generic_429_without_a_quota_marker_is_not_a_wall(self) -> None:
+        self.add_session("ses_throttled")
+        t = self.now * 1000
+        error = {"status": 429, "message": "temporarily throttled"}
+        self.add_row("ses_throttled", "assistant", 1, t - 2000, {"finish": "error", "error": error})
+        self.add_row("ses_throttled", "idle", 2, t - 1000, {"outcome": "failed", "error": error})
+        self.con.commit()
+
+        self.assertEqual(auto_resume.session_wall_status("ses_throttled", self.db), "not_stuck")
+        self.assertEqual(auto_resume.stuck_sessions_since(self.now - 3600, self.db), [])
+
+    def test_startup_prefilter_sees_every_wall_marker(self) -> None:
+        self.add_session("ses_insufficient")
+        t = self.now * 1000
+        error = {"type": "error", "code": "insufficient_quota", "message": "out of credits"}
+        self.add_row("ses_insufficient", "assistant", 1, t - 2000, {"finish": "error", "error": error})
+        self.add_row("ses_insufficient", "idle", 2, t - 1000, {"outcome": "failed", "error": error})
+        self.con.commit()
+
+        self.assertEqual(
+            auto_resume.stuck_sessions_since(self.now - 3600, self.db),
+            ["ses_insufficient"],
+        )
+
+    def test_resume_sessions_reports_only_spawned_sessions(self) -> None:
+        self.build_sessions()
+        seen: list[str] = []
+        with mock.patch.object(
+            auto_resume, "find_opencode_cli", return_value=r"C:\fake\opencode-cli.exe"
+        ), mock.patch.object(auto_resume, "_continue_in_flight", return_value=False), \
+                mock.patch.object(auto_resume.subprocess, "Popen") as popen:
+            sent, _notes = auto_resume.resume_sessions(
+                ["ses_idle_wall", "ses_finished"],
+                db_path=self.db,
+                on_sent=seen.append,
+            )
+
+        self.assertEqual(sent, 1)
+        self.assertEqual(seen, ["ses_idle_wall"])
+        popen.assert_called_once()
+
     def test_resume_sessions_skips_finished_and_active_chats(self) -> None:
         self.build_sessions()
         with mock.patch.object(
@@ -319,6 +360,26 @@ class GuardDispatchTargetTests(unittest.TestCase):
         self.assertEqual(saved["pending"], {})
         self.assertIn("ses_stuck", saved["resumed"])
         self.assertIn("[auto-resume] sent ->", self.log_file.read_text(encoding="utf-8"))
+
+    def test_failed_spawn_does_not_mark_the_chat_resumed(self) -> None:
+        state = dict(zen_guard._default_state())
+        state["pending"] = {"ses_stuck": self.now - 60}
+        self.state_file.write_text(json.dumps(state), encoding="utf-8")
+        with mock.patch.object(auto_resume, "is_auto_resume_enabled", return_value=True), \
+                mock.patch.object(auto_resume, "clear_opencode_free_limit", return_value=0), \
+                mock.patch.object(
+                    auto_resume, "find_opencode_cli", return_value=r"C:\fake\opencode-cli.exe"
+                ), mock.patch.object(auto_resume, "_continue_in_flight", return_value=False), \
+                mock.patch.object(
+                    auto_resume.subprocess,
+                    "Popen",
+                    side_effect=OSError("cannot spawn"),
+                ), mock.patch.object(zen_guard.time, "sleep"):
+            zen_guard._dispatch_auto_resume(state)
+        saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertIn("ses_stuck", saved["pending"])
+        self.assertNotIn("ses_stuck", saved["resumed"])
+        self.assertIn("not sent ->", self.log_file.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

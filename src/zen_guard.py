@@ -26,7 +26,9 @@ from ouc_common import (
     OPENCODE_LOG_FILE,
     acquire_mutex,
     append_log,
+    atomic_write_text,
     ensure_dirs,
+    file_lock,
     find_warp_cli,
     get_egress_v6,
     get_warp_local_v6,
@@ -97,7 +99,7 @@ TUNNEL_STATUS_MAX_AGE = QUIET_MAX_WAIT + 60
 def _heartbeat() -> None:
     """Cheap liveness signal the app checks; a running but hung guard stops writing this."""
     try:
-        HEARTBEAT_FILE.write_text(str(int(time.time())), encoding="utf-8")
+        atomic_write_text(HEARTBEAT_FILE, str(int(time.time())))
     except Exception:
         pass
 
@@ -111,6 +113,8 @@ def _default_state(offset: int = 0) -> dict:
         "current": "",
         "wall_pending": False,
         "wall_seen": 0,
+        "wall_generation": 0,
+        "handled_wall_generation": 0,
         "last_ok_hop": 0,
         "last_wait_log": 0,
         "pending": {},
@@ -133,24 +137,44 @@ def _default_state(offset: int = 0) -> dict:
     }
 
 
+def _log_size() -> int:
+    try:
+        return OPENCODE_LOG_FILE.stat().st_size if OPENCODE_LOG_FILE.is_file() else 0
+    except OSError:
+        return 0
+
+
+def _state_lock_path() -> Path:
+    return GUARD_STATE_FILE.with_name(GUARD_STATE_FILE.name + ".lock")
+
+
 def _load_state() -> dict:
     if not GUARD_STATE_FILE.is_file():
-        offset = OPENCODE_LOG_FILE.stat().st_size if OPENCODE_LOG_FILE.is_file() else 0
-        state = _default_state(offset)
+        state = _default_state(_log_size())
         _save_state(state)
         return state
     try:
         data = json.loads(GUARD_STATE_FILE.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            return {**_default_state(), **data}
+            state = {**_default_state(), **data}
+            # A state file without an offset must not replay the whole client
+            # log: start from the current end like a fresh state file does.
+            if "offset" not in data:
+                state["offset"] = _log_size()
+            return state
     except Exception:
         pass
-    return _default_state()
+    # Corrupt state is replaced with a valid one anchored at the current end of
+    # the log, so old wall lines are not processed a second time.
+    state = _default_state(_log_size())
+    _save_state(state)
+    append_log(GUARD_LOG_FILE, "guard state was unreadable - reset at the current log offset")
+    return state
 
 
 def _save_state(state: dict) -> None:
     try:
-        GUARD_STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+        atomic_write_text(GUARD_STATE_FILE, json.dumps(state))
     except Exception:
         pass
 
@@ -192,24 +216,19 @@ def _dispatch_auto_resume(state: dict) -> None:
             session_wall_status,
         )
 
-        # Always clear client-side free-limit locks immediately upon rotation
-        clear_opencode_free_limit()
-
-        sids = _resumable(state)
-        pending = state.setdefault("pending", {})
+        # Disabled means disabled: no lockout purge, no resumed stamp, and the
+        # pending queue is left untouched for when the user turns it back on.
         if not is_auto_resume_enabled():
             append_log(
                 GUARD_LOG_FILE,
                 "[auto-resume] resume is turned off in the dashboard - no 'continue' was sent",
             )
-            now = time.time()
-            for sid in sids:
-                state.setdefault("resumed", {})[sid] = now
-                pending.pop(sid, None)
-            _prune(state)
-            _save_state(state)
             return
 
+        clear_opencode_free_limit()
+
+        sids = _resumable(state)
+        pending = state.setdefault("pending", {})
         verified: list[str] = []
         skipped: list[str] = []
         for sid in sids:
@@ -220,18 +239,36 @@ def _dispatch_auto_resume(state: dict) -> None:
                 skipped.append(f"{sid[:12]}: skipped ({status})")
                 pending.pop(sid, None)
 
+        sent_ids: list[str] = []
+
+        def _record_sent(sid: str) -> None:
+            if sid not in sent_ids:
+                sent_ids.append(sid)
+
         if verified:
             time.sleep(1.5)
-        ok, res_msg = resume_active_session(verified or None, db_path=OPENCODE_DB_FILE)
+        ok, res_msg = resume_active_session(
+            verified or None,
+            db_path=OPENCODE_DB_FILE,
+            on_sent=_record_sent,
+        )
         if skipped:
             res_msg = f"{res_msg} | {'; '.join(skipped)}"
         outcome = "sent" if ok else "not sent"
         append_log(GUARD_LOG_FILE, f"[auto-resume] {outcome} -> {res_msg}")
 
         now = time.time()
-        for sid in verified:
-            state.setdefault("resumed", {})[sid] = now
+        resumed = state.setdefault("resumed", {})
+        for sid in sent_ids:
+            resumed[sid] = now
             pending.pop(sid, None)
+        # A verified chat whose 'continue' did not spawn stays queued so the
+        # next attempt can retry it; only chats that stopped being stuck drop out.
+        for sid in verified:
+            if sid in sent_ids:
+                continue
+            if session_wall_status(sid, db_path=OPENCODE_DB_FILE) != "stuck":
+                pending.pop(sid, None)
         _prune(state)
         _save_state(state)
     except Exception as exc:
@@ -257,13 +294,21 @@ def _sessions_stuck_on_wall(now: float | None = None) -> list[str]:
 
 
 def _rescue_stuck_sessions(state: dict, now: int | None = None) -> int:
-    """Queue chats left on the wall before this start and resume them.
+    """Queue chats left on the wall before this start for the next rotation.
 
     A reboot, an update or a manual stop all leave the guard blind to a wall
     that already happened, and the user would sit in front of a chat that never
-    continues. Returns how many were queued.
+    continues. The chats are queued here and sent by the normal post-rotation
+    dispatch once a fresh address lands, never on the address that hit the wall.
+    Returns how many were queued.
     """
-    now = int(time.time()) if now is None else now
+    try:
+        from auto_resume import is_auto_resume_enabled
+    except Exception:
+        return 0
+    if not is_auto_resume_enabled():
+        return 0
+    now = int(time.time()) if now is None else int(now)
     pending = state.setdefault("pending", {})
     resumed = state.get("resumed") or {}
     queued = 0
@@ -275,13 +320,18 @@ def _rescue_stuck_sessions(state: dict, now: int | None = None) -> int:
         queued += 1
     if not queued:
         return 0
+    # This is a fresh queue item, even when an already handled old wall is still
+    # recorded in state; bump the generation so the old-wall shortcut cannot
+    # swallow it before a rotation happens.
+    state["wall_generation"] = int(state.get("wall_generation", 0) or 0) + 1
     state["wall_pending"] = True
+    state["wall_seen"] = now
     _save_state(state)
     append_log(
         GUARD_LOG_FILE,
-        f"{queued} chat(s) were left on the free limit before this start - resuming them",
+        f"{queued} chat(s) were left on the free limit before this start - "
+        "queued for resume after the next fresh address",
     )
-    _dispatch_auto_resume(state)
     return queued
 
 
@@ -395,7 +445,12 @@ def _proxy_has_tunnels(now: float) -> bool:
         stamp = float(data.get("active_tunnels_ts", 0) or 0)
     except (TypeError, ValueError):
         return False
-    return count > 0 and now - stamp <= TUNNEL_STATUS_MAX_AGE
+    if count <= 0 or stamp <= 0:
+        return False
+    age = now - stamp
+    # A future timestamp (clock change or corrupt snapshot) must not keep
+    # rotation blocked indefinitely; allow only one second of integer rounding.
+    return -1.0 <= age <= TUNNEL_STATUS_MAX_AGE
 
 
 def _work_is_live(now: float | None = None) -> bool:
@@ -413,7 +468,8 @@ def _work_is_live(now: float | None = None) -> bool:
         age = now - OPENCODE_LOG_FILE.stat().st_mtime
     except OSError:
         return False
-    return age < QUIET_SECONDS
+    # A future mtime is not evidence of a live stream either.
+    return -1.0 <= age < QUIET_SECONDS
 
 
 def _egress_mode() -> str:
@@ -424,6 +480,22 @@ def _egress_mode() -> str:
         return str(get_egress_config().get("mode", "warp"))
     except Exception:
         return "warp"
+
+
+def _wall_already_handled(state: dict) -> bool:
+    """True when the latest recorded wall was already answered by a rotation.
+
+    A monotonic generation avoids dropping a fresh wall that lands in the same
+    second as the previous successful hop. The timestamp fallback keeps state
+    files written by older builds readable.
+    """
+    generation = int(state.get("wall_generation", 0) or 0)
+    handled_generation = int(state.get("handled_wall_generation", 0) or 0)
+    if generation:
+        return bool(handled_generation and generation <= handled_generation)
+    last_ok = int(state.get("last_ok_hop", 0) or 0)
+    seen = int(state.get("wall_seen", 0) or 0)
+    return bool(seen and last_ok and seen <= last_ok)
 
 
 def _rotation_wait(state: dict) -> int:
@@ -770,50 +842,33 @@ def _read_new_log_bytes(state: dict) -> tuple[bool, list[str]]:
             with OPENCODE_LOG_FILE.open("rb") as fh:
                 fh.seek(start)
                 chunk = fh.read(delta).decode("utf-8", errors="replace")
-            chunk_lower = chunk.lower()
-            wall_patterns = (
-                "quotaexceeded",
-                "quota exceeded",
-                "quota_exceeded",
-                "free usage limit",
-                "free usage exceeded",
-                "free-tier usage limit",
-                "usage limit reached",
-                "exceeded your current quota",
-                "credits exhausted",
-                "rate limit exceeded",
-                "rate_limit_exceeded",
-                "rate limited",
-                "ratelimited",
-                "resource_exhausted",
-                "429 too many requests",
-                "status=429",
-                "status: 429",
-                "status 429",
-                "code=429",
-            )
-            if any(p in chunk_lower for p in wall_patterns):
-                wall = True
-                try:
-                    from auto_resume import session_id_in
-                except Exception:
-                    session_id_in = None
-                if session_id_in:
-                    for line in chunk.splitlines():
-                        low = line.lower()
-                        if any(p in low for p in wall_patterns):
-                            sid = session_id_in(line)
-                            if sid and sid not in sessions:
-                                sessions.append(sid)
         except OSError:
-            pass
+            chunk = ""
+        if chunk:
+            try:
+                from auto_resume import session_id_in, wall_text_hit
+            except Exception:
+                session_id_in = None
+                wall_text_hit = None
+            if wall_text_hit is not None:
+                if wall_text_hit(chunk):
+                    wall = True
+                    for line in chunk.splitlines():
+                        if not wall_text_hit(line):
+                            continue
+                        sid = session_id_in(line) if session_id_in else ""
+                        if sid and sid not in sessions:
+                            sessions.append(sid)
 
     state["offset"] = size
     if wall:
+        stamp = int(time.time())
         state["wall_pending"] = True
-        state["wall_seen"] = int(time.time())
-        if "free usage limit" in chunk_lower:
-            state["last_free_wall"] = state["wall_seen"]
+        state["wall_seen"] = stamp
+        # Every wall pattern, not only the literal free-limit phrase, dates the
+        # fresh-wall latch; a stale timestamp would misclassify the next wall.
+        state["last_free_wall"] = stamp
+        state["wall_generation"] = int(state.get("wall_generation", 0) or 0) + 1
     _save_state(state)
     return wall, sessions
 
@@ -841,6 +896,7 @@ def _relay_wall_new(state: dict) -> bool:
     state["wall_pending"] = True
     state["wall_seen"] = max(int(state.get("wall_seen", 0) or 0), ts)
     state["last_free_wall"] = state["wall_seen"]
+    state["wall_generation"] = int(state.get("wall_generation", 0) or 0) + 1
     _save_state(state)
     return True
 
@@ -866,6 +922,7 @@ def _rotate(state: dict, warp_bin: str | None) -> bool:
             state["hops"] = int(state.get("hops", 0) or 0) + 1
             if ok:
                 state["last_ok_hop"] = now
+                state["handled_wall_generation"] = int(state.get("wall_generation", 0) or 0)
             _save_state(state)
             append_log(GUARD_LOG_FILE, f"Tor rotated #{state['hops']}: {msg}")
             if ok:
@@ -885,6 +942,7 @@ def _rotate(state: dict, warp_bin: str | None) -> bool:
             state["hops"] = int(state.get("hops", 0) or 0) + 1
             if ok:
                 state["last_ok_hop"] = now
+                state["handled_wall_generation"] = int(state.get("wall_generation", 0) or 0)
             _save_state(state)
             append_log(GUARD_LOG_FILE, f"Custom proxy rotated #{state['hops']}: {msg}")
             if ok:
@@ -949,6 +1007,7 @@ def _rotate(state: dict, warp_bin: str | None) -> bool:
         state["current"] = new_v6
         state["hops"] = int(state.get("hops", 0) or 0) + 1
         state["last_ok_hop"] = now
+        state["handled_wall_generation"] = int(state.get("wall_generation", 0) or 0)
         state["failed_hops"] = 0
         # A landed hop never lifts a pause: _pause_left owns that, so a wall the
         # guard already proved follows the IP cannot be undone by a rotation that
@@ -1006,113 +1065,111 @@ def main() -> int:
         return 0
 
     warp_bin = find_warp_cli()
-    state = _load_state()
-    append_log(
-        GUARD_LOG_FILE,
-        f"guard up (poll {POLL_SECONDS}s, cooldown {COOLDOWN_SECONDS}s, warp={'found' if warp_bin else 'none'})",
-    )
-    _heartbeat()
-    # A wall that happened while the guard was stopped is invisible to the log
-    # reader, so anything still sitting on it is picked up here.
-    if _pause_left(state, int(time.time())) <= 0:
-        _rescue_stuck_sessions(state)
+    with file_lock(_state_lock_path()):
+        state = _load_state()
+        append_log(
+            GUARD_LOG_FILE,
+            f"guard up (poll {POLL_SECONDS}s, cooldown {COOLDOWN_SECONDS}s, warp={'found' if warp_bin else 'none'})",
+        )
+        _heartbeat()
+        # A wall that happened while the guard was stopped is invisible to the log
+        # reader, so anything still sitting on it is picked up here.
+        if _pause_left(state, int(time.time())) <= 0:
+            _rescue_stuck_sessions(state)
 
     while True:
         time.sleep(POLL_SECONDS)
         try:
             _heartbeat()
-            state = _load_state()
-            now = int(time.time())
-            paused = _pause_left(state, now) > 0
-            wall, sessions = _read_new_log_bytes(state)
-            if _relay_wall_new(state):
-                wall = True
-            if wall:
-                pending = state.setdefault("pending", {})
-                for sid in sessions:
-                    pending.setdefault(sid, now)
-                _save_state(state)
-                # A fresh account is the cheapest answer to a wall and the only
-                # one a free-tier pause does not cover: the pause is about
-                # reconnecting the tunnel, not about who is asking.
-                if _switch_account(state, now):
+            with file_lock(_state_lock_path()):
+                state = _load_state()
+                now = int(time.time())
+                paused = _pause_left(state, now) > 0
+                wall, sessions = _read_new_log_bytes(state)
+                if _relay_wall_new(state):
+                    wall = True
+                if wall:
+                    pending = state.setdefault("pending", {})
+                    for sid in sessions:
+                        pending.setdefault(sid, now)
+                    _save_state(state)
+                    # A fresh account is the cheapest answer to a wall and the only
+                    # one a free-tier pause does not cover: the pause is about
+                    # reconnecting the tunnel, not about who is asking.
+                    if _switch_account(state, now):
+                        continue
+                if paused:
+                    # Single gate in front of the IP work: while auto-rotation is
+                    # paused this process neither reconnects WARP nor sends "continue".
                     continue
-            if paused:
-                # Single gate in front of the IP work: while auto-rotation is
-                # paused this process neither reconnects WARP nor sends "continue".
-                continue
-            if not wall and not state.get("wall_pending"):
-                continue
-
-            if wall:
-                if _note_wall(state, now):
+                if not wall and not state.get("wall_pending"):
                     continue
 
-            last_hop = int(state.get("last_hop", 0) or 0)
-            last_ok = int(state.get("last_ok_hop", 0) or 0)
-            seen = int(state.get("wall_seen", 0) or 0)
-            if seen and seen <= last_ok:
-                # The wall came from the session that was already rotated.
-                for sid in list(state.get("pending") or {}):
-                    state.setdefault("resumed", {})[sid] = last_ok
-                    (state.get("pending") or {}).pop(sid, None)
-                _prune(state)
-                state["wall_pending"] = False
-                _save_state(state)
-                continue
+                if wall:
+                    if _note_wall(state, now):
+                        continue
 
-            # A hop that already failed, or a wall that came back right after a
-            # confirmed new address, holds the next rotation longer than the
-            # normal cooldown.
-            hold = _rotation_wait(state)
-            age = now - last_hop
-            if age >= hold:
-                blocked = _rotation_blocked(
-                    state, now, _work_is_live(), urgent=wall
-                )
-                if blocked:
-                    # Reconnecting WARP resets every live socket, so a rotation
-                    # never lands on top of a streaming response.
-                    last_log = int(state.get("last_defer_log", 0) or 0)
-                    if now - last_log >= 60:
-                        state["last_defer_log"] = now
-                        append_log(
-                            GUARD_LOG_FILE,
-                            "rotation held back - a request is still streaming; "
-                            "the route is swapped once the session goes quiet",
-                        )
-                    state["wall_pending"] = True
+                last_hop = int(state.get("last_hop", 0) or 0)
+                last_ok = int(state.get("last_ok_hop", 0) or 0)
+                if _wall_already_handled(state):
+                    # The recorded wall was already answered by a rotation; close it
+                    # without inventing a 'resumed' stamp for chats that were not sent.
+                    state["wall_pending"] = False
                     _save_state(state)
                     continue
-                state["wall_pending"] = False
-                _save_state(state)
-                if not _rotate(state, warp_bin):
-                    state["wall_pending"] = True
-                    _save_state(state)
-            else:
-                # Only continue other tabs when the last hop really produced a
-                # new IP. A failed hop or one that stayed on the same /64 must
-                # not send 'continue' on the old, limited address.
-                fresh_ip = wall and last_ok >= last_hop
-                resumable = _resumable(state) if fresh_ip else []
-                if resumable:
-                    # Other tabs that were cut off by the same wall arrived after
-                    # the IP change; the new IP is fresh, so continue them too.
-                    append_log(
-                        GUARD_LOG_FILE,
-                        f"{len(resumable)} more chat(s) hit the limit around the last IP change "
-                        f"({age}s ago) - sending them 'continue'",
+
+                # A hop that already failed, or a wall that came back right after a
+                # confirmed new address, holds the next rotation longer than the
+                # normal cooldown.
+                hold = _rotation_wait(state)
+                age = now - last_hop
+                if age >= hold:
+                    blocked = _rotation_blocked(
+                        state, now, _work_is_live(), urgent=wall
                     )
-                    _dispatch_auto_resume(state)
+                    if blocked:
+                        # Reconnecting WARP resets every live socket, so a rotation
+                        # never lands on top of a streaming response.
+                        last_log = int(state.get("last_defer_log", 0) or 0)
+                        if now - last_log >= 60:
+                            state["last_defer_log"] = now
+                            append_log(
+                                GUARD_LOG_FILE,
+                                "rotation held back - a request is still streaming; "
+                                "the route is swapped once the session goes quiet",
+                            )
+                        state["wall_pending"] = True
+                        _save_state(state)
+                        continue
+                    state["wall_pending"] = False
+                    _save_state(state)
+                    if not _rotate(state, warp_bin):
+                        state["wall_pending"] = True
+                        _save_state(state)
                 else:
-                    last_log = int(state.get("last_wait_log", 0) or 0)
-                    if now - last_log >= 60:
+                    # Only continue other tabs when the last hop really produced a
+                    # new IP. A failed hop or one that stayed on the same /64 must
+                    # not send 'continue' on the old, limited address.
+                    fresh_ip = wall and last_ok >= last_hop
+                    resumable = _resumable(state) if fresh_ip else []
+                    if resumable:
+                        # Other tabs that were cut off by the same wall arrived after
+                        # the IP change; the new IP is fresh, so continue them too.
                         append_log(
                             GUARD_LOG_FILE,
-                            f"wall queued - waiting out cooldown ({age}s < {hold}s)",
+                            f"{len(resumable)} more chat(s) hit the limit around the last IP change "
+                            f"({age}s ago) - sending them 'continue'",
                         )
-                        state["last_wait_log"] = now
-                        _save_state(state)
+                        _dispatch_auto_resume(state)
+                    else:
+                        last_log = int(state.get("last_wait_log", 0) or 0)
+                        if now - last_log >= 60:
+                            append_log(
+                                GUARD_LOG_FILE,
+                                f"wall queued - waiting out cooldown ({age}s < {hold}s)",
+                            )
+                            state["last_wait_log"] = now
+                            _save_state(state)
         except Exception as exc:
             append_log(GUARD_LOG_FILE, f"guard error: {exc}")
 

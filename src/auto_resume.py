@@ -24,7 +24,13 @@ _SRC = Path(__file__).resolve().parent
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from ouc_common import LANE_DIR, clean_child_env, find_opencode_cli, opencode_command
+from ouc_common import (
+    LANE_DIR,
+    atomic_write_text,
+    clean_child_env,
+    find_opencode_cli,
+    opencode_command,
+)
 
 AUTO_RESUME_FLAG = LANE_DIR / "auto_resume.flag"
 OPENCODE_DB_FILE = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
@@ -52,14 +58,15 @@ _WALL_ERROR_MARKERS = (
 )
 
 # SQL pre-filter for startup rescue: only sessions that mentioned a wall error.
-_WALL_SQL_MARKERS = (
-    "%FreeUsageLimitError%",
-    "%provider.free-limit%",
-    "%Free usage limit%",
-    "%QuotaExceeded%",
-    "%quota_exceeded%",
-    "%rate_limit_exceeded%",
-)
+# Keep this derived from the runtime markers so a new marker cannot be honoured
+# by session_wall_status while being invisible to the startup rescue query.
+_WALL_SQL_MARKERS = tuple(f"%{marker}%" for marker in _WALL_ERROR_MARKERS)
+
+
+def wall_text_hit(text: str) -> bool:
+    """True when arbitrary log/error text contains a known wall marker."""
+    low = (text or "").lower()
+    return any(marker in low for marker in _WALL_ERROR_MARKERS)
 
 
 def is_auto_resume_enabled() -> bool:
@@ -75,7 +82,7 @@ def is_auto_resume_enabled() -> bool:
 def set_auto_resume(enable: bool) -> None:
     """Enable or disable the auto-resume feature."""
     LANE_DIR.mkdir(parents=True, exist_ok=True)
-    AUTO_RESUME_FLAG.write_text("1\n" if enable else "0\n", encoding="utf-8")
+    atomic_write_text(AUTO_RESUME_FLAG, "1\n" if enable else "0\n")
 
 
 def clear_opencode_free_limit() -> int:
@@ -136,8 +143,6 @@ def _wall_error_hit(data: dict) -> bool:
     stuck. Legacy rows without an ``error`` key fall back to the whole row.
     """
     error = data.get("error")
-    if isinstance(error, dict) and str(error.get("status", "")) == "429":
-        return True
     if isinstance(error, (dict, list)):
         haystack = json.dumps(error, ensure_ascii=False).lower()
     elif isinstance(error, str):
@@ -146,6 +151,8 @@ def _wall_error_hit(data: dict) -> bool:
         haystack = json.dumps(data, ensure_ascii=False).lower()
     else:
         return False
+    # A bare 429 status is not enough: unrelated throttles/abuse errors also
+    # carry it. The structured error must name the quota wall itself.
     return any(marker in haystack for marker in _WALL_ERROR_MARKERS)
 
 
@@ -315,8 +322,14 @@ def _continue_in_flight(oc: str, session_id: str) -> bool:
 def resume_sessions(
     session_ids: list[str],
     db_path: Path | str | None = None,
+    on_sent=None,
 ) -> tuple[int, list[str]]:
-    """Send 'continue' only to listed sessions whose newest row is still the wall."""
+    """Send 'continue' only to listed sessions whose newest row is still the wall.
+
+    ``on_sent(session_id)`` is called only after a process was actually spawned,
+    so callers can record the exact chats that were handled instead of assuming
+    every verified chat was sent.
+    """
     wanted = list(dict.fromkeys(s for s in session_ids if s))
     if not wanted:
         return 0, []
@@ -342,6 +355,11 @@ def resume_sessions(
                 kwargs["start_new_session"] = True
             subprocess.Popen(opencode_command(oc, ["run", "--session", sid, "continue"]), **kwargs)
             sent += 1
+            if on_sent is not None:
+                try:
+                    on_sent(sid)
+                except Exception as exc:
+                    notes.append(f"{sid[:12]}: sent, but callback failed: {exc}")
         except Exception as exc:
             notes.append(f"{sid[:12]}: {exc}")
     return sent, notes
@@ -350,6 +368,7 @@ def resume_sessions(
 def resume_active_session(
     session_ids: list[str] | None = None,
     db_path: Path | str | None = None,
+    on_sent=None,
 ) -> tuple[bool, str]:
     """Resume verified chats waiting on the limit; never guesses a target."""
     if not is_auto_resume_enabled():
@@ -365,7 +384,7 @@ def resume_active_session(
         details.append("no chat verified as waiting on the limit - nothing sent")
         return False, " | ".join(details)
 
-    sent, notes = resume_sessions(wanted, db_path=db_path)
+    sent, notes = resume_sessions(wanted, db_path=db_path, on_sent=on_sent)
     details.append(f"sent 'continue' to {sent} of {len(wanted)} chat(s) that hit the limit")
     details.extend(notes)
     if sent:

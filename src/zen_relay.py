@@ -24,6 +24,7 @@ from ouc_common import (
     RELAY_PORT,
     SERVICE_PROXY_PORT,
     append_log,
+    atomic_write_text,
     ensure_dirs,
 )
 from zen_proxy import _connect_upstream, build_warp_state
@@ -58,6 +59,16 @@ WALL_MARKERS = (
     b"exceeded your current quota",
     b"credits exhausted",
     b"resource_exhausted",
+)
+
+# These messages mean the client config could not be read or was malformed,
+# not that it merely had nothing for the relay to undo. ``main`` turns them
+# into a non-zero exit so uninstall and the dashboard can report the failure
+# instead of treating a broken config as already restored.
+_CLIENT_CONFIG_ERROR_MARKERS = (
+    "client config could not",
+    "client config is not valid JSON",
+    "client config is not a JSON object",
 )
 
 _WARP_STATE = None
@@ -103,7 +114,8 @@ def wall_hit(status: int, body_prefix: bytes) -> bool:
 def record_wall(status: int) -> None:
     """Leave the wall where the guard can find it, with when it happened."""
     try:
-        WALL_FILE.write_text(
+        atomic_write_text(
+            WALL_FILE,
             json.dumps({"ts": int(time.time()), "status": status}),
             encoding="utf-8",
         )
@@ -145,7 +157,7 @@ def record_relay_budget(status: int, sent_bytes: int, headers: list[tuple[str, s
             cur["remaining"] = remaining
         cur["ts"] = int(time.time())
         try:
-            RELAY_BUDGET_FILE.write_text(json.dumps(cur), encoding="utf-8")
+            atomic_write_text(RELAY_BUDGET_FILE, json.dumps(cur), encoding="utf-8")
         except OSError:
             pass
 
@@ -229,27 +241,46 @@ class _Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
+    def _read_exact(self, size: int) -> bytes:
+        """Read exactly ``size`` bytes or fail instead of silently truncating."""
+        out = bytearray()
+        while len(out) < size:
+            chunk = self.rfile.read(size - len(out))
+            if not chunk:
+                raise ValueError("request body truncated")
+            out += chunk
+        return bytes(out)
+
     def _read_chunked(self) -> bytes:
         out = bytearray()
         while True:
-            line = self.rfile.readline(65536)
+            line = self.rfile.readline(65537)
             if not line:
-                break
+                raise ValueError("request body truncated")
+            if len(line) > 65536 or not line.endswith(b"\n"):
+                raise ValueError("malformed chunk header")
             size_text = line.split(b";", 1)[0].strip()
             try:
-                size = int(size_text or b"0", 16)
+                size = int(size_text, 16)
             except ValueError:
+                raise ValueError("malformed chunk header")
+            if size < 0:
                 raise ValueError("malformed chunk header")
             if size == 0:
                 while True:
-                    trailer = self.rfile.readline(65536)
-                    if trailer in (b"\r\n", b"\n", b""):
+                    trailer = self.rfile.readline(65537)
+                    if not trailer:
+                        raise ValueError("request body truncated")
+                    if trailer in (b"\r\n", b"\n"):
                         break
+                    if len(trailer) > 65536 or not trailer.endswith(b"\n"):
+                        raise ValueError("malformed chunk header")
                 break
             if len(out) + size > MAX_BODY:
                 raise ValueError("request body too large")
-            out += self.rfile.read(size)
-            self.rfile.read(2)
+            out += self._read_exact(size)
+            if self._read_exact(2) != b"\r\n":
+                raise ValueError("malformed chunk terminator")
         return bytes(out)
 
     def _read_body(self) -> bytes:
@@ -264,7 +295,7 @@ class _Handler(BaseHTTPRequestHandler):
             raise ValueError("malformed Content-Length")
         if length < 0 or length > MAX_BODY:
             raise ValueError("request body too large")
-        return self.rfile.read(length) if length else b""
+        return self._read_exact(length) if length else b""
 
     def _request_headers(self) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -303,6 +334,18 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json(
                 400, {"error": {"type": "RelayError", "message": str(exc)}}
+            )
+            return
+        except OSError as exc:
+            append_log(RELAY_LOG_FILE, f"{method} request body read failed: {exc}")
+            self._send_json(
+                400,
+                {
+                    "error": {
+                        "type": "RelayError",
+                        "message": f"request body could not be read: {exc}",
+                    }
+                },
             )
             return
 
@@ -345,42 +388,106 @@ class _Handler(BaseHTTPRequestHandler):
 
         prefix = bytearray()
         sent = 0
-        try:
+        stream_error = ""
+        client_gone = False
+        chunked = resp.length is None
+
+        class _ClientGone(Exception):
+            pass
+
+        def _capture(data: bytes) -> None:
+            if len(prefix) < WALL_SCAN_BYTES and data:
+                prefix.extend(data[: WALL_SCAN_BYTES - len(prefix)])
+
+        def _write_payload(data: bytes) -> None:
+            nonlocal sent
+            if not data:
+                return
+            if chunked:
+                self._write_chunk(data)
+            else:
+                self.wfile.write(data)
+                self.wfile.flush()
+            sent += len(data)
+
+        def _send_headers() -> None:
             self.send_response(resp.status, resp.reason)
             for key, value in resp.getheaders():
                 if key.lower() in _HOP_HEADERS:
                     continue
                 self.send_header(key, value)
-            chunked = resp.length is None
             if chunked:
                 self.send_header("Transfer-Encoding", "chunked")
             else:
                 self.send_header("Content-Length", str(resp.length))
             self.end_headers()
 
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                if len(prefix) < WALL_SCAN_BYTES:
-                    prefix += chunk[: WALL_SCAN_BYTES - len(prefix)]
-                if chunked:
-                    self._write_chunk(chunk)
-                else:
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-                sent += len(chunk)
-            if chunked:
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            # The client hung up mid-stream. The response still says what it
-            # says, so a limit in it is recorded rather than lost with the
-            # connection.
-            pass
-        except OSError as exc:
-            append_log(RELAY_LOG_FILE, f"{method} {target} stream error: {exc}")
-            return
+        def _client_io(callback) -> None:
+            try:
+                callback()
+            except OSError as exc:
+                raise _ClientGone() from exc
+
+        completed = False
+        try:
+            try:
+                _client_io(_send_headers)
+            except _ClientGone:
+                client_gone = True
+                self.close_connection = True
+            else:
+                while True:
+                    try:
+                        chunk = resp.read(65536)
+                    except http.client.IncompleteRead as exc:
+                        partial = bytes(getattr(exc, "partial", b"") or b"")
+                        if partial:
+                            _capture(partial)
+                            try:
+                                _client_io(lambda p=partial: _write_payload(p))
+                            except _ClientGone:
+                                client_gone = True
+                        expected = getattr(exc, "expected", None)
+                        stream_error = f"IncompleteRead: got {len(partial)} bytes"
+                        if expected is not None:
+                            stream_error += f", missing {expected}"
+                        self.close_connection = True
+                        break
+                    except (http.client.HTTPException, OSError, ValueError) as exc:
+                        stream_error = f"{type(exc).__name__}: {exc}"
+                        self.close_connection = True
+                        break
+                    if not chunk:
+                        remaining = resp.length
+                        if not chunked and remaining is not None and remaining > 0:
+                            # http.client returns b"" on an early EOF with a
+                            # Content-Length body instead of raising; the
+                            # missing byte count is still on the response.
+                            stream_error = (
+                                f"IncompleteRead: missing {remaining} bytes"
+                            )
+                            self.close_connection = True
+                        else:
+                            completed = True
+                        break
+                    _capture(chunk)
+                    try:
+                        _client_io(lambda c=chunk: _write_payload(c))
+                    except _ClientGone:
+                        client_gone = True
+                        self.close_connection = True
+                        break
+                if completed and chunked and not client_gone:
+                    try:
+                        _client_io(
+                            lambda: (
+                                self.wfile.write(b"0\r\n\r\n"),
+                                self.wfile.flush(),
+                            )
+                        )
+                    except _ClientGone:
+                        client_gone = True
+                        self.close_connection = True
         finally:
             try:
                 conn.close()
@@ -391,11 +498,17 @@ class _Handler(BaseHTTPRequestHandler):
         if walled:
             record_wall(resp.status)
         record_relay_budget(resp.status, sent, resp.getheaders())
+        note = ""
+        if client_gone:
+            note = " [client closed]"
+        elif stream_error:
+            note = f" [stream error: {stream_error}]"
         append_log(
             RELAY_LOG_FILE,
             f"{method} {target} -> {resp.status} {sent}B in "
             f"{int((time.time() - started) * 1000)}ms"
-            + (" [limit]" if walled else ""),
+            + (" [limit]" if walled else "")
+            + note,
         )
 
 
@@ -433,13 +546,12 @@ def _load_client_config() -> tuple[dict | None, str]:
 
 
 def _write_client_config(cfg: dict) -> str:
-    """Write the client config as plain UTF-8, keeping unrelated keys as they are."""
+    """Write the client config atomically as plain UTF-8, keeping unrelated keys."""
     try:
-        CLIENT_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CLIENT_CONFIG_FILE.write_text(
+        atomic_write_text(
+            CLIENT_CONFIG_FILE,
             json.dumps(cfg, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
-            newline="\n",
         )
     except OSError as exc:
         return f"client config could not be written: {exc}"
@@ -464,9 +576,10 @@ def _save_client_snapshot(cfg: dict) -> None:
         "entry": entry if isinstance(entry, dict) else None,
     }
     try:
-        CLIENT_SNAPSHOT_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CLIENT_SNAPSHOT_FILE.write_text(
-            json.dumps(payload, indent=2), encoding="utf-8"
+        atomic_write_text(
+            CLIENT_SNAPSHOT_FILE,
+            json.dumps(payload, indent=2),
+            encoding="utf-8",
         )
     except OSError:
         pass
@@ -599,16 +712,22 @@ def unwire_client() -> str:
     return "opencode provider restored" if changed else "client config was never wired"
 
 
+def _client_config_error(message: str) -> bool:
+    return any(marker in message for marker in _CLIENT_CONFIG_ERROR_MARKERS)
+
+
 def main(argv: list[str] | None = None) -> int:
     import sys
 
     args = list(sys.argv[1:] if argv is None else argv)
     if "--wire" in args:
-        print(wire_client())
-        return 0
+        message = wire_client()
+        print(message)
+        return 1 if _client_config_error(message) else 0
     if "--unwire" in args:
-        print(unwire_client())
-        return 0
+        message = unwire_client()
+        print(message)
+        return 1 if _client_config_error(message) else 0
     ensure_dirs()
     server, bound = start_relay_server(RELAY_PORT)
     append_log(RELAY_LOG_FILE, f"relay listening on 127.0.0.1:{bound}")
