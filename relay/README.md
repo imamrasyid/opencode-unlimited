@@ -28,6 +28,48 @@ Whichever lane is active, the client sees the same thing:
   non-negotiable: a MITM proxy gets `403 FreeTierError` because the fingerprint
   changes.
 
+This directory documents the **VPS-side** `blockrelay.py` server. It is separate
+from the **local model relay** the Switchback client runs on Windows; see
+[Local model relay (client side)](#local-model-relay-client-side) below. The
+hardening change `eae3e56` did not modify `blockrelay.py`.
+
+## Local model relay (client side)
+
+The Windows app ships a second, local relay in `src/zen_relay.py`. It listens on
+loopback `127.0.0.1:41988` (hosted by the keeper, not by this VPS service) and
+exposes the OpenCode model path so requests still travel through the client's
+single proxy dialler:
+
+- It maps `/v1/...` to `/inference/openai/v1/...`, answers `/health`, and dials
+  upstream via `zen_proxy`'s `_connect_upstream` path, so the selected egress
+  mode (WARP, Tor, custom pool, or this relay) and its rotation hold/repair rules
+  apply to model traffic too.
+- Request bodies are validated before forwarding: malformed or out-of-range
+  `Content-Length`, truncated bodies, malformed chunked framing, and bodies over
+  **32 MiB** return `400` JSON and are never sent upstream. Responses
+  are streamed without buffering; `IncompleteRead`, short `Content-Length`
+  bodies, and upstream stream errors are logged to `lane/relay.log`, close the
+  client connection, and never emit a completed chunked terminator.
+- A `403`/`429` whose body prefix contains a wall marker atomically writes
+  `lane/relay_wall.json` (timestamp + status) for the guard. Request/byte
+  counters and the last rate-limit header snapshot are written atomically to
+  `lane/relay_budget.json`.
+- Wiring is `python src/zen_relay.py --wire` / `--unwire`. `opencode.json` is
+  read as `utf-8-sig` (a BOM makes OpenCode reject the file) and written
+  atomically as plain UTF-8. The original `opencode` provider entry is snapshotted
+  once to `lane/client_patch.json`; later wires never overwrite that snapshot.
+  `--wire` removes `npm`, sets `options.baseURL` to the loopback relay, and
+  defaults `options.apiKey` to `public`. `--unwire` restores the snapshot or
+  strips a loopback `baseURL` / `apiKey=public`, including provider entries that
+  point at the lane's own `41987`/`41988` ports (both `127.0.0.1` and `localhost`).
+- `--wire` and `--unwire` exit `1` when the client config cannot be read, is not
+  valid JSON, or is not a JSON object, and leave the file untouched. Proxy
+  credentials are redacted from logs and diagnostics.
+
+The local relay is not a replacement for the VPS `blockrelay.py`: it does not
+mint fresh `/64` blocks or serve the `relay://` custom proxy protocol. To use
+this server, follow the client setup below.
+
 ## Requirements
 
 | Lane | Item | Detail |
@@ -456,3 +498,6 @@ blockrelay.py -c config.json client-revoke --id cl_9f2c...
 | `503 no free blocks left` | every prefix block is burnt for today | add a prefix or a WarpGate lane; resets at 00:00 UTC |
 | `407` on CONNECT | missing or wrong token | re-copy the `relay://` string |
 | Rotation works, app still limited | client kept the old connection | guard restarts the lane; confirm `state.json` shows the new block |
+| Local relay returns `400` on a model call | malformed request framing or body over 32 MiB | check `lane/relay.log`; the body was rejected before upstream |
+| Local relay call hangs then closes | upstream stream truncated | check `lane/relay.log` for `IncompleteRead`/upstream error; client sees an incomplete response |
+| `zen_relay.py --wire` exits `1` | `opencode.json` unreadable, invalid JSON, or not an object | fix the config file; it was deliberately left untouched |
