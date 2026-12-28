@@ -97,6 +97,7 @@ $ArgsList = @(
     "--hidden-import", "psutil",
     "--hidden-import", "ouc_common",
     "--hidden-import", "ouc_firewall",
+    "--hidden-import", "edge_pool",
     "--hidden-import", "zen_proxy",
     "--hidden-import", "zen_relay",
     "--hidden-import", "zen_lane",

@@ -8,10 +8,13 @@ import shutil
 import socket
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
+import edge_pool
 from ouc_common import (
     BIN_DIR,
     GUARD_STATE_FILE,
+    LANE_DIR,
     RELAY_PORT,
     SERVICE_PROXY_PORT,
     TASK_GUARD,
@@ -58,6 +61,96 @@ def _task_exists(task_name: str) -> bool:
         return res.returncode == 0
     except Exception:
         return False
+
+
+def _report_edge_pool(lane_dir: Path | str | None = None) -> None:
+    """Print validated edge cache health, failed seeds, and the current edge."""
+    base = Path(lane_dir) if lane_dir is not None else LANE_DIR
+    try:
+        summary = edge_pool.summary(lane_dir=base)
+    except Exception as exc:
+        _warn(f"edge health cache unreadable: {exc}")
+        return
+    gate = summary.get("gate") or {}
+    if not gate.get("ok"):
+        reason = str(gate.get("reason") or "unknown")
+        if reason == "warp_scope_isolated":
+            print("       edge validation skipped: isolated WARP scope uses its SOCKS proxy")
+        elif reason.startswith("egress_"):
+            print(
+                f"       edge validation skipped: {reason[len('egress_'):]} egress "
+                "does not use Cloudflare edges"
+            )
+        elif reason == "warp_unhealthy":
+            _warn("edge validation paused: WARP tunnel is not healthy")
+        else:
+            _warn(f"edge validation paused: {reason}")
+    total = int(summary.get("total") or 0)
+    if not total:
+        if gate.get("ok"):
+            _warn(
+                "edge health cache missing - run Refresh in the dashboard or wait "
+                "for keeper validation"
+            )
+        return
+    healthy = int(summary.get("healthy_count") or 0)
+    checked_at = summary.get("checked_at")
+    age = summary.get("age_seconds")
+    if checked_at is None or age is None:
+        when = "never"
+    elif int(age) >= 120:
+        when = f"{int(age) // 60}m ago"
+    else:
+        when = f"{int(age)}s ago"
+    freshness = "fresh" if summary.get("fresh") else "stale"
+    msg = f"edge pool: {healthy}/{total} healthy · checked {when} ({freshness})"
+    if gate.get("ok") and summary.get("fresh") and healthy > 0:
+        _ok(msg)
+    else:
+        _warn(msg)
+    unhealthy_detail = summary.get("unhealthy_detail") or []
+    if unhealthy_detail:
+        shown = unhealthy_detail[:4]
+        parts = [
+            f"{item.get('addr')} ({item.get('error') or 'probe failed'})"
+            for item in shown
+        ]
+        extra = (
+            f" (+{len(unhealthy_detail) - len(shown)} more)"
+            if len(unhealthy_detail) > len(shown)
+            else ""
+        )
+        seed_failures = summary.get("seed_failures") or []
+        seed_note = (
+            f" · {len(seed_failures)} bootstrap seed failure"
+            f"{'s' if len(seed_failures) != 1 else ''}"
+            if seed_failures
+            else ""
+        )
+        _warn(f"failed edges: {'; '.join(parts)}{extra}{seed_note}")
+    runtime_failed = summary.get("runtime_failed") or []
+    if runtime_failed:
+        _warn(f"runtime-unhealthy edges: {', '.join(runtime_failed[:4])}")
+    last_edge = ""
+    try:
+        last_edge_file = base / "last_edge.txt"
+        if last_edge_file.is_file():
+            last_edge = last_edge_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    if not last_edge:
+        print("       current edge: auto (no pinned edge yet)")
+        return
+    healthy_list = summary.get("healthy") or []
+    unhealthy_list = summary.get("unhealthy") or []
+    if last_edge in healthy_list:
+        _ok(f"current edge: {last_edge} (healthy)")
+    elif last_edge in unhealthy_list:
+        _warn(f"current edge: {last_edge} (failed validation - re-roll recommended)")
+    elif last_edge in runtime_failed:
+        _warn(f"current edge: {last_edge} (runtime failures - re-roll recommended)")
+    else:
+        _warn(f"current edge: {last_edge} (not in validated pool)")
 
 
 def main() -> int:
@@ -197,6 +290,9 @@ def main() -> int:
                 _ok(f"WARP adapter IPv6: {local_v6}")
             else:
                 _warn("CloudflareWARP adapter IPv6 missing - switch to App-Only (Isolated) mode or check WARP TUN adapter")
+
+    # 3. Edge pool health cache
+    _report_edge_pool(LANE_DIR)
 
     # 4. External egress check
     egress = get_egress_ip(timeout=8.0)

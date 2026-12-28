@@ -15,6 +15,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import edge_pool
 from ouc_common import (
     LANE_DIR,
     PAUSE_FILE,
@@ -45,6 +46,10 @@ FALLBACK_FLAG = LANE_DIR / "fallback.flag"
 EDGE_CONNECT_TIMEOUT = 3.0
 EDGE_TRY_LIMIT = 3
 EDGE_FAILURE_COOLDOWN = 120.0
+# How often the proxy re-validates the edge cache, and how soon to retry when
+# validation was gated (WARP down / isolated scope) or failed.
+EDGE_REFRESH_INTERVAL = 300.0
+EDGE_REFRESH_RETRY = 60.0
 # A WARP reconnect replaces the tunnel address; give the adapter a short,
 # bounded window to publish the new one before declaring the route dead.
 STALE_ADDRESS_WAIT = 6.0
@@ -235,6 +240,14 @@ def proxy_status() -> dict:
     return data
 
 
+def _record_runtime_feedback(fn, edge: str, **kwargs) -> None:
+    """Persist runtime edge evidence without letting disk errors break dialling."""
+    try:
+        fn(edge, lane_dir=LANE_DIR, **kwargs)
+    except Exception:
+        pass
+
+
 class _WarpState:
     """Thread-safe cache for active WARP IPv6 and auto-rotated pinned edge."""
 
@@ -267,11 +280,13 @@ class _WarpState:
                 mtime = reroll_file.stat().st_mtime
                 if mtime > self._reroll_mtime:
                     self._reroll_mtime = mtime
-                    fresh_pool = fetch_opencode_aaaa_pool() or self._pool
+                    fresh_pool = edge_pool.validated_pool(LANE_DIR) or self._pool
                     self._pool = fresh_pool
                     choices = [c for c in fresh_pool if c != self._edge] or fresh_pool
-                    self._edge = random.choice(choices)
-                    (LANE_DIR / "last_edge.txt").write_text(self._edge + "\n", encoding="utf-8")
+                    if choices:
+                        self._edge = random.choice(choices)
+                        (LANE_DIR / "last_edge.txt").write_text(self._edge + "\n", encoding="utf-8")
+                    edge_pool.request_refresh(LANE_DIR, callback=self.apply_health_summary)
             except Exception:
                 pass
 
@@ -324,6 +339,7 @@ class _WarpState:
                     (LANE_DIR / "last_edge.txt").write_text(edge + "\n", encoding="utf-8")
                 except Exception:
                     pass
+        _record_runtime_feedback(edge_pool.record_edge_ok, edge)
         _clear_fallback()
 
     def mark_edge_failed(self, edge: str) -> None:
@@ -333,6 +349,41 @@ class _WarpState:
                 self._edge = self._pick_edge_locked(exclude=edge)
                 try:
                     (LANE_DIR / "last_edge.txt").write_text(self._edge + "\n", encoding="utf-8")
+                except Exception:
+                    pass
+        _record_runtime_feedback(edge_pool.record_edge_failed, edge)
+
+    def _edge_pinned_locked(self) -> bool:
+        if os.environ.get("OUC_PIN_EDGE"):
+            return True
+        override_file = LANE_DIR / "edge_override.txt"
+        try:
+            if override_file.is_file():
+                val = override_file.read_text(encoding="utf-8").strip()
+                if val and val.lower() != "auto" and ":" in val:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def apply_health_summary(self, summary: dict) -> None:
+        """Adopt a validated healthy pool without overriding an explicit pin."""
+        if not isinstance(summary, dict):
+            return
+        pool = [str(edge) for edge in (summary.get("healthy") or []) if edge]
+        if not pool:
+            return
+        with self._lock:
+            self._pool = pool
+            if self._edge in pool or self._edge_pinned_locked():
+                return
+            replacement = self._pick_edge_locked()
+            if replacement and replacement != self._edge:
+                self._edge = replacement
+                try:
+                    (LANE_DIR / "last_edge.txt").write_text(
+                        replacement + "\n", encoding="utf-8"
+                    )
                 except Exception:
                     pass
 
@@ -348,27 +399,31 @@ class _WarpState:
         """
         if not edge:
             return ""
+        _record_runtime_feedback(edge_pool.record_stream_reset, edge)
         now = time.monotonic()
+        replacement = ""
         with self._lock:
             stamps = [
                 t for t in self._stream_fails.get(edge, []) if now - t < 300.0
             ]
             stamps.append(now)
             self._stream_fails[edge] = stamps
-            if len(stamps) < 2 or edge != self._edge:
-                return ""
-            replacement = self._pick_edge_locked(exclude=edge)
-            if not replacement or replacement == edge:
-                return ""
-            self._edge = replacement
-            self._bad_edges[edge] = now
-            try:
-                (LANE_DIR / "last_edge.txt").write_text(
-                    replacement + "\n", encoding="utf-8"
-                )
-            except Exception:
-                pass
-            return replacement
+            if len(stamps) >= 2 and edge == self._edge:
+                replacement = self._pick_edge_locked(exclude=edge)
+                if replacement and replacement != edge:
+                    self._edge = replacement
+                    self._bad_edges[edge] = now
+                    try:
+                        (LANE_DIR / "last_edge.txt").write_text(
+                            replacement + "\n", encoding="utf-8"
+                        )
+                    except Exception:
+                        pass
+                else:
+                    replacement = ""
+        if replacement:
+            _record_runtime_feedback(edge_pool.record_edge_failed, edge)
+        return replacement
 
     def invalidate(self) -> None:
         """Drop the cached tunnel address after WARP reconnects."""
@@ -391,15 +446,19 @@ class _WarpState:
                     prefix = normalize_v6_64(v6)
                     if prefix and self._last_prefix and prefix != self._last_prefix:
                         if not os.environ.get("OUC_PIN_EDGE"):
-                            fresh_pool = fetch_opencode_aaaa_pool() or self._pool
+                            fresh_pool = edge_pool.validated_pool(LANE_DIR) or self._pool
                             self._pool = fresh_pool
-                            self._edge = random.choice(fresh_pool)
-                            try:
-                                (LANE_DIR / "last_edge.txt").write_text(
-                                    self._edge + "\n", encoding="utf-8"
-                                )
-                            except Exception:
-                                pass
+                            if fresh_pool:
+                                self._edge = random.choice(fresh_pool)
+                                try:
+                                    (LANE_DIR / "last_edge.txt").write_text(
+                                        self._edge + "\n", encoding="utf-8"
+                                    )
+                                except Exception:
+                                    pass
+                        edge_pool.request_refresh(
+                            LANE_DIR, callback=self.apply_health_summary
+                        )
                     if prefix:
                         self._last_prefix = prefix
                 self._apply_edge_controls()
@@ -1214,8 +1273,11 @@ def build_warp_state() -> tuple[_WarpState, str]:
         pool: list[str] = []
         chosen_edge = ""
     else:
-        pool = fetch_opencode_aaaa_pool()
-        chosen_edge = pinned_edge or random.choice(pool)
+        pool = edge_pool.bootstrap_pool(LANE_DIR)
+        if pinned_edge:
+            chosen_edge = pinned_edge
+        else:
+            chosen_edge = random.choice(pool) if pool else ""
 
     try:
         ensure_dirs()
@@ -1225,6 +1287,32 @@ def build_warp_state() -> tuple[_WarpState, str]:
         pass
 
     return _WarpState(pool=pool, initial_edge=chosen_edge, ttl=1.5), chosen_edge
+
+
+def _edge_refresh_loop(warp_state: _WarpState) -> None:
+    """Periodically refresh the validated edge cache and adopt healthy edges."""
+    while True:
+        sleep_for = EDGE_REFRESH_INTERVAL
+        try:
+            if _active_warp_scope() == "isolated":
+                time.sleep(EDGE_REFRESH_RETRY)
+                continue
+            result = edge_pool.refresh_pool(lane_dir=LANE_DIR, force=False)
+            if result.get("refreshed"):
+                if result.get("healthy"):
+                    warp_state.apply_health_summary(result)
+                    sleep_for = EDGE_REFRESH_INTERVAL
+                else:
+                    sleep_for = EDGE_REFRESH_RETRY
+            else:
+                if result.get("skipped") == "fresh" and result.get("healthy"):
+                    warp_state.apply_health_summary(result)
+                if result.get("error"):
+                    append_log(PROXY_LOG_FILE, f"edge_health: {result['error']}")
+                sleep_for = EDGE_REFRESH_RETRY
+        except Exception:
+            sleep_for = EDGE_REFRESH_RETRY
+        time.sleep(sleep_for)
 
 
 def start_proxy_server(port: int = 0) -> tuple[_ThreadedTCPServer, int, str]:
@@ -1257,6 +1345,10 @@ def start_proxy_server(port: int = 0) -> tuple[_ThreadedTCPServer, int, str]:
                 pass
 
     threading.Thread(target=_watch_controls, daemon=True).start()
+    if _active_warp_scope() != "isolated":
+        threading.Thread(
+            target=_edge_refresh_loop, args=(warp_state,), daemon=True
+        ).start()
     return srv, actual_port, chosen_edge
 
 

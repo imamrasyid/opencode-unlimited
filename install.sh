@@ -174,7 +174,7 @@ chmod +x "$DEST/scripts/"*.sh
 # The Linux lane runs the same hardened HTTP CONNECT proxy as Windows. Bun
 # ignores socks5:// proxy variables, so this proxy is what actually carries
 # OpenCode traffic through WARP's local SOCKS listener.
-PY_MODULES="ouc_common.py zen_proxy.py proxy_chain.py tor_manager.py"
+PY_MODULES="ouc_common.py edge_pool.py zen_proxy.py proxy_chain.py tor_manager.py"
 if [ -n "$SRC" ]; then
   for f in $PY_MODULES; do
     cp "$SRC/src/$f" "$DEST/python/$f" || die "could not install $f"

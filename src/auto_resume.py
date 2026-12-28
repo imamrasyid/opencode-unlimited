@@ -1,27 +1,65 @@
 """Auto-resume for Switchback.
 
 Automatically detects when a rate limit is bypassed, clears client-side database
-lockouts (free-limit / go-upsell), reloads the OpenCode interface, and sends
-a 'continue' action to the active OpenCode session.
+lockouts (free-limit / go-upsell), and sends a 'continue' action only to OpenCode
+sessions whose newest turn is still sitting on the quota error.
+
+Targeting is deliberately strict: a session is resumed only when OpenCode's own
+database confirms that its latest user/assistant/idle row is the wall error
+itself. Finished, active, archived, or differently-errored chats are skipped.
+There is no keyboard typing and no "latest session" guess.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 _SRC = Path(__file__).resolve().parent
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from ouc_common import LANE_DIR, find_opencode_cli, opencode_command
+from ouc_common import LANE_DIR, clean_child_env, find_opencode_cli, opencode_command
 
 AUTO_RESUME_FLAG = LANE_DIR / "auto_resume.flag"
+OPENCODE_DB_FILE = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+
+# Markers that identify the client-side wall in the structured error object.
+_WALL_ERROR_MARKERS = (
+    "freeusagelimiterror",
+    "provider.free-limit",
+    "free usage limit",
+    "quotaexceeded",
+    "quota exceeded",
+    "quota_exceeded",
+    "free-tier usage limit",
+    "free usage exceeded",
+    "usage limit reached",
+    "exceeded your current quota",
+    "credits exhausted",
+    "insufficient_quota",
+    "resource_exhausted",
+    "rate limit exceeded",
+    "rate_limit_exceeded",
+    "rate limited",
+    "ratelimited",
+    "too many requests",
+)
+
+# SQL pre-filter for startup rescue: only sessions that mentioned a wall error.
+_WALL_SQL_MARKERS = (
+    "%FreeUsageLimitError%",
+    "%provider.free-limit%",
+    "%Free usage limit%",
+    "%QuotaExceeded%",
+    "%quota_exceeded%",
+    "%rate_limit_exceeded%",
+)
 
 
 def is_auto_resume_enabled() -> bool:
@@ -78,149 +116,149 @@ def clear_opencode_free_limit() -> int:
     return deleted
 
 
-def get_latest_session_info() -> tuple[str, str, str] | None:
-    """Query opencode.db for the most recently active non-archived session.
+def _db_path(db_path: Path | str | None) -> Path:
+    return Path(db_path) if db_path is not None else OPENCODE_DB_FILE
 
-    Returns (session_id, directory, title) or None.
+
+def _connect_ro(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(
+        f"file:{path.as_posix()}?mode=ro",
+        uri=True,
+        timeout=3.0,
+    )
+
+
+def _wall_error_hit(data: dict) -> bool:
+    """True when the structured error of a message is the quota/rate wall.
+
+    Only the message's own ``error`` object is inspected, so ordinary assistant
+    text or user text that merely mentions "rate limit" cannot mark a chat as
+    stuck. Legacy rows without an ``error`` key fall back to the whole row.
     """
-    db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
-    if not db_path.is_file():
-        return None
+    error = data.get("error")
+    if isinstance(error, dict) and str(error.get("status", "")) == "429":
+        return True
+    if isinstance(error, (dict, list)):
+        haystack = json.dumps(error, ensure_ascii=False).lower()
+    elif isinstance(error, str):
+        haystack = error.lower()
+    elif "error" not in data:
+        haystack = json.dumps(data, ensure_ascii=False).lower()
+    else:
+        return False
+    return any(marker in haystack for marker in _WALL_ERROR_MARKERS)
+
+
+def _session_wall_status_conn(conn: sqlite3.Connection, session_id: str) -> str:
+    """Classify a session from its newest turn-state row.
+
+    Returns ``stuck`` only when OpenCode still records the quota error as the
+    session's last state. Anything newer (a user retry, another assistant step,
+    a successful idle, a different error, archival) makes it ``not_stuck``.
+    """
+    if not session_id:
+        return "missing"
+    row = conn.execute(
+        "SELECT time_archived FROM session_v2 WHERE id = ?",
+        (session_id,),
+    ).fetchone()
+    if row is None:
+        return "missing"
+    if row[0] is not None:
+        return "archived"
+
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(session_message)")}
+    if "type" in columns:
+        order = "time_created DESC, seq DESC" if "seq" in columns else "time_created DESC, rowid DESC"
+        latest = conn.execute(
+            "SELECT type, data FROM session_message "
+            "WHERE session_id = ? AND (type IN ('user', 'assistant', 'idle') OR type IS NULL) "
+            f"ORDER BY {order} LIMIT 1",
+            (session_id,),
+        ).fetchone()
+    else:
+        # Legacy/minimal test schema: every row is an assistant-like row.
+        latest = conn.execute(
+            "SELECT NULL, data FROM session_message "
+            "WHERE session_id = ? ORDER BY time_created DESC, rowid DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+    if not latest:
+        return "not_stuck"
+
     try:
-        conn = sqlite3.connect(str(db_path), timeout=3.0)
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT id, directory, title FROM session_v2 "
-            "WHERE time_archived IS NULL "
-            "ORDER BY time_updated DESC LIMIT 1"
-        )
-        row = cur.fetchone()
-        conn.close()
-        if row and row[0]:
-            return str(row[0]), str(row[1] or ""), str(row[2] or "")
+        data = json.loads(latest[1] or "{}")
+    except (TypeError, ValueError):
+        return "not_stuck"
+    if not isinstance(data, dict):
+        return "not_stuck"
+
+    kind = (latest[0] or "assistant").lower()
+    if kind == "user":
+        return "not_stuck"
+    if kind == "idle":
+        if data.get("outcome") != "failed":
+            return "not_stuck"
+        return "stuck" if _wall_error_hit(data) else "not_stuck"
+    if kind == "assistant":
+        if data.get("finish") != "error":
+            return "not_stuck"
+        return "stuck" if _wall_error_hit(data) else "not_stuck"
+    return "not_stuck"
+
+
+def session_wall_status(session_id: str, db_path: Path | str | None = None) -> str:
+    """Return ``stuck``, ``not_stuck``, ``archived``, ``missing`` or ``unknown``."""
+    path = _db_path(db_path)
+    if not path.is_file():
+        return "unknown"
+    try:
+        conn = _connect_ro(path)
     except Exception:
-        pass
-    return None
-
-
-def send_continue_keystroke(reload_first: bool = True) -> bool:
-    """Send reload (^r) and 'continue{ENTER}' to active OpenCode Desktop or Terminal window."""
-    if sys.platform != "win32":
+        return "unknown"
+    try:
+        return _session_wall_status_conn(conn, session_id)
+    except Exception:
+        return "unknown"
+    finally:
         try:
-            import shutil
-            if shutil.which("xdotool"):
-                if reload_first:
-                    subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "opencode", "key", "--clearmodifiers", "ctrl+r"], capture_output=True, timeout=2.0)
-                    time.sleep(1.2)
-                subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "opencode", "type", "--clearmodifiers", "continue"], capture_output=True, timeout=2.0)
-                subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "opencode", "key", "--clearmodifiers", "Return"], capture_output=True, timeout=2.0)
-                return True
+            conn.close()
         except Exception:
             pass
-        return False
 
-    # 1. Native Windows Win32 API window focus and key dispatch
+
+def stuck_sessions_since(cutoff_ts: float, db_path: Path | str | None = None) -> list[str]:
+    """Chats that hit a wall since ``cutoff_ts`` and are still stuck on it now."""
+    path = _db_path(db_path)
+    if not path.is_file():
+        return []
     try:
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = ctypes.windll.user32
-        user32.GetForegroundWindow.restype = wintypes.HWND
-        user32.IsWindowVisible.argtypes = [wintypes.HWND]
-        user32.IsWindowVisible.restype = wintypes.BOOL
-        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-        user32.GetWindowTextLengthW.restype = ctypes.c_int
-        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-        user32.GetWindowTextW.restype = ctypes.c_int
-        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-        user32.ShowWindow.restype = wintypes.BOOL
-        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-        user32.SetForegroundWindow.restype = wintypes.BOOL
-        target_hwnds = []
-
-        def _enum_cb(hwnd, _):
-            if user32.IsWindowVisible(hwnd):
-                length = user32.GetWindowTextLengthW(hwnd)
-                buf = ctypes.create_unicode_buffer(length + 1)
-                user32.GetWindowTextW(hwnd, buf, length + 1)
-                title = buf.value.lower()
-                pid = wintypes.DWORD()
-                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                if pid.value == os.getpid():
-                    return True
-                pname = ""
-                try:
-                    import psutil
-                    pname = psutil.Process(pid.value).name().lower()
-                except Exception:
-                    pass
-                if "unlimited" in pname or "switchback" in pname:
-                    return True
-                if pname in ("opencode.exe", "opencode-cli.exe"):
-                    target_hwnds.append((hwnd, buf.value, pname))
-                elif pname in (
-                    "windowsterminal.exe",
-                    "cmd.exe",
-                    "powershell.exe",
-                    "pwsh.exe",
-                    "conhost.exe",
-                    "mintty.exe",
-                    "wezterm-gui.exe",
-                    "alacritty.exe",
-                ) and "opencode" in title:
-                    target_hwnds.append((hwnd, buf.value, pname))
-            return True
-
-        CB_TYPE = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        user32.EnumWindows.argtypes = [CB_TYPE, wintypes.LPARAM]
-        user32.EnumWindows.restype = wintypes.BOOL
-        user32.EnumWindows(CB_TYPE(_enum_cb), 0)
-
-        for hwnd, title, pname in target_hwnds:
-            # SW_RESTORE = 9
-            user32.ShowWindow(hwnd, 9)
-            user32.SetForegroundWindow(hwnd)
-            time.sleep(0.4)
-            if user32.GetForegroundWindow() != hwnd:
-                # Windows refused the focus change; never type into another app.
-                continue
-            # If requested, send Ctrl+R to reload UI (reloading drops the free-limit block screen)
-            if reload_first and pname == "opencode.exe":
-                ps_reload = """
-                Add-Type -AssemblyName System.Windows.Forms
-                [System.Windows.Forms.SendKeys]::SendWait("^r")
-                """
-                subprocess.run(
-                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_reload],
-                    capture_output=True,
-                    creationflags=0x08000000,
-                    timeout=3.0,
-                )
-                time.sleep(1.2)
-                if user32.GetForegroundWindow() != hwnd:
-                    user32.ShowWindow(hwnd, 9)
-                    user32.SetForegroundWindow(hwnd)
-                    time.sleep(0.4)
-                    if user32.GetForegroundWindow() != hwnd:
-                        continue
-
-            ps_send = """
-            Add-Type -AssemblyName System.Windows.Forms
-            [System.Windows.Forms.SendKeys]::SendWait("continue{ENTER}")
-            """
-            subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_send],
-                capture_output=True,
-                creationflags=0x08000000,
-                timeout=4.0,
-            )
-            return True
+        conn = _connect_ro(path)
     except Exception:
-        pass
-
-    return False
+        return []
+    try:
+        cutoff_ms = int(float(cutoff_ts) * 1000)
+        clause = " OR ".join(["m.data LIKE ?"] * len(_WALL_SQL_MARKERS))
+        rows = conn.execute(
+            "SELECT DISTINCT m.session_id FROM session_message AS m "
+            "JOIN session_v2 AS s ON s.id = m.session_id "
+            "WHERE s.time_archived IS NULL AND m.time_created >= ? "
+            f"AND ({clause})",
+            (cutoff_ms, *_WALL_SQL_MARKERS),
+        ).fetchall()
+        stuck: list[str] = []
+        for (session_id,) in rows:
+            sid = str(session_id)
+            if _session_wall_status_conn(conn, sid) == "stuck":
+                stuck.append(sid)
+        return stuck
+    except Exception:
+        return []
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 _SESSION_ID_RE = re.compile(r"\bsessionID=(ses_[A-Za-z0-9]+)")
@@ -232,10 +270,10 @@ def session_id_in(line: str) -> str:
     return match.group(1) if match else ""
 
 
-def _session_directory(session_id: str) -> str:
-    db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+def _session_directory(session_id: str, db_path: Path | str | None = None) -> str:
+    path = _db_path(db_path)
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+        conn = _connect_ro(path)
         try:
             row = conn.execute("SELECT directory FROM session_v2 WHERE id = ?", (session_id,)).fetchone()
         finally:
@@ -245,40 +283,59 @@ def _session_directory(session_id: str) -> str:
         return ""
 
 
-def _stop_stale_continue(oc: str, session_id: str) -> None:
-    """End an earlier 'continue' we sent to this session if it is still hanging around."""
+def _continue_in_flight(oc: str, session_id: str) -> bool:
+    """True when a 'continue' run for this session is already alive.
+
+    Starting a second one would create a duplicate turn in the same chat, so
+    the existing run is left alone instead of being killed or duplicated.
+    """
     try:
         import psutil
-
-        exe_name = Path(oc).name.lower()
+    except Exception:
+        return False
+    exe_name = Path(oc).name.lower()
+    try:
         for proc in psutil.process_iter(["name", "cmdline"]):
             try:
+                name = (proc.info.get("name") or "").lower()
                 cmd = proc.info.get("cmdline") or []
-                if (
-                    (proc.info.get("name") or "").lower() == exe_name
-                    and "run" in cmd
-                    and session_id in cmd
-                    and cmd[-1:] == ["continue"]
-                ):
-                    proc.kill()
+                if not cmd:
+                    continue
+                joined = " ".join(cmd).lower()
+                is_oc = name == exe_name or "opencode" in joined
+                if is_oc and "run" in cmd and session_id in cmd and cmd[-1:] == ["continue"]:
+                    return True
             except Exception:
-                pass
+                continue
     except Exception:
         pass
+    return False
 
 
-def resume_sessions(session_ids: list[str]) -> tuple[int, list[str]]:
-    """Send 'continue' to each listed session through OpenCode's background service."""
+def resume_sessions(
+    session_ids: list[str],
+    db_path: Path | str | None = None,
+) -> tuple[int, list[str]]:
+    """Send 'continue' only to listed sessions whose newest row is still the wall."""
+    wanted = list(dict.fromkeys(s for s in session_ids if s))
+    if not wanted:
+        return 0, []
     oc = find_opencode_cli()
     if not oc:
         return 0, ["OpenCode CLI not found"]
     sent, notes = 0, []
-    for sid in dict.fromkeys(s for s in session_ids if s):
-        directory = _session_directory(sid)
+    for sid in wanted:
+        status = session_wall_status(sid, db_path)
+        if status != "stuck":
+            notes.append(f"{sid[:12]}: skipped ({status})")
+            continue
+        if _continue_in_flight(oc, sid):
+            notes.append(f"{sid[:12]}: skipped (continue already running)")
+            continue
+        directory = _session_directory(sid, db_path)
         cwd = directory if (directory and os.path.isdir(directory)) else None
-        _stop_stale_continue(oc, sid)
         try:
-            kwargs: dict = {"cwd": cwd, "close_fds": True}
+            kwargs: dict = {"cwd": cwd, "close_fds": True, "env": clean_child_env()}
             if sys.platform == "win32":
                 kwargs["creationflags"] = 0x08000000 | 0x00000008
             else:
@@ -290,30 +347,11 @@ def resume_sessions(session_ids: list[str]) -> tuple[int, list[str]]:
     return sent, notes
 
 
-def _dispatch_cli_resume(oc: str, sess: tuple[str, str, str] | None) -> bool:
-    """Start one CLI run that continues the newest session."""
-    if sess:
-        sess_id, directory, _title = sess
-        cmd = opencode_command(oc, ["run", "--session", sess_id, "continue"])
-        cwd = directory if (directory and os.path.isdir(directory)) else None
-    else:
-        cmd = opencode_command(oc, ["run", "--continue", "continue"])
-        cwd = None
-
-    try:
-        kwargs: dict = {"cwd": cwd, "close_fds": True}
-        if sys.platform == "win32":
-            kwargs["creationflags"] = 0x08000000 | 0x00000008
-        else:
-            kwargs["start_new_session"] = True
-        subprocess.Popen(cmd, **kwargs)
-        return True
-    except Exception:
-        return False
-
-
-def resume_active_session(session_ids: list[str] | None = None) -> tuple[bool, str]:
-    """Resume OpenCode after a new IP: every given session, or the active one if none are known."""
+def resume_active_session(
+    session_ids: list[str] | None = None,
+    db_path: Path | str | None = None,
+) -> tuple[bool, str]:
+    """Resume verified chats waiting on the limit; never guesses a target."""
     if not is_auto_resume_enabled():
         return False, "Auto-resume is disabled."
 
@@ -322,31 +360,14 @@ def resume_active_session(session_ids: list[str] | None = None) -> tuple[bool, s
     if cleared > 0:
         details.append(f"cleared {cleared} rate limit entries from database")
 
-    if session_ids:
-        sent, notes = resume_sessions(session_ids)
-        details.append(f"sent 'continue' to {sent} of {len(set(session_ids))} chat(s) that hit the limit")
-        details.extend(notes)
-        if sent:
-            return True, " | ".join(details)
-        # Nothing could be sent that way: fall through to the active window.
+    wanted = list(dict.fromkeys(s for s in (session_ids or []) if s))
+    if not wanted:
+        details.append("no chat verified as waiting on the limit - nothing sent")
+        return False, " | ".join(details)
 
-    # Prefer the open Desktop window so the user sees the resumed session.
-    # Only fall back to a detached CLI run when no window is available; running
-    # both at once creates duplicate turns in the same session.
-    if send_continue_keystroke(reload_first=True):
-        details.append("sent reload and 'continue' to the OpenCode window")
+    sent, notes = resume_sessions(wanted, db_path=db_path)
+    details.append(f"sent 'continue' to {sent} of {len(wanted)} chat(s) that hit the limit")
+    details.extend(notes)
+    if sent:
         return True, " | ".join(details)
-
-    oc = find_opencode_cli()
-    if oc:
-        sess = get_latest_session_info()
-        if _dispatch_cli_resume(oc, sess):
-            target = f"session {sess[0][:8]}..." if sess else "last session"
-            details.append(f"dispatched CLI continue to {target}")
-            return True, " | ".join(details)
-
-    if cleared > 0:
-        return False, (
-            " | ".join(details) + " but no OpenCode window or session was available"
-        )
-    return False, "No active session or window found to resume."
+    return False, " | ".join(details)

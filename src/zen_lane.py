@@ -10,6 +10,7 @@ import time
 
 from ouc_common import (
     LANE_DIR,
+    clean_child_env,
     ensure_warp_mode,
     ensure_warp_protocol,
     find_opencode_cli,
@@ -131,7 +132,7 @@ def main() -> int:
         cmd = [target, *args]
         if target.lower().endswith((".cmd", ".bat")):
             cmd = [os.environ.get("COMSPEC", "cmd.exe"), "/c", *cmd]
-        return subprocess.run(cmd).returncode
+        return subprocess.run(cmd, env=clean_child_env()).returncode
 
     if not _ensure_tunnel_up():
         print(
@@ -143,13 +144,16 @@ def main() -> int:
 
     srv, port, _edge = start_proxy_server(0)
     proxy_url = f"http://127.0.0.1:{port}"
-    env = os.environ.copy()
-    env["HTTPS_PROXY"] = proxy_url
-    env["HTTP_PROXY"] = proxy_url
-    env["https_proxy"] = proxy_url
-    env["http_proxy"] = proxy_url
-    env["NO_PROXY"] = "127.0.0.1,localhost,::1"
-    env["no_proxy"] = "127.0.0.1,localhost,::1"
+    env = clean_child_env(
+        {
+            "HTTPS_PROXY": proxy_url,
+            "HTTP_PROXY": proxy_url,
+            "https_proxy": proxy_url,
+            "http_proxy": proxy_url,
+            "NO_PROXY": "127.0.0.1,localhost,::1",
+            "no_proxy": "127.0.0.1,localhost,::1",
+        }
+    )
 
     launch_args = list(args)
     if desktop_mode:

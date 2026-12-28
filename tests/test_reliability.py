@@ -1342,5 +1342,163 @@ class AutostartTests(unittest.TestCase):
         self.assertIn("Keeper", result["message"])
 
 
+class ChildEnvironmentIsolationTests(unittest.TestCase):
+    """Onefile runtime state must never leak into long-lived child processes."""
+
+    def _polluted_env(self) -> tuple[dict[str, str], str, str]:
+        temp = os.path.abspath(tempfile.gettempdir())
+        mei = os.path.join(temp, "_MEI00004f942")
+        kept = os.path.join(os.path.dirname(temp), "Tools", "bin")
+        env = {
+            "PATH": os.pathsep.join(
+                [
+                    os.path.join(mei, "pywin32_system32"),
+                    kept,
+                    os.path.join(mei, "webview", "lib"),
+                ]
+            ),
+            "_PYI_ARCHIVE_FILE": r"D:\Project\Switchback.exe",
+            "_PYI_APPLICATION_HOME_DIR": mei,
+            "_PYI_PARENT_PROCESS_LEVEL": "1",
+            "_MEIPASS2": mei,
+            "PYINSTALLER_RESET_ENVIRONMENT": "1",
+            "KEEP_ME": "yes",
+        }
+        return env, mei, kept
+
+    def test_clean_child_env_strips_pyinstaller_state_and_mei_paths(self) -> None:
+        polluted, mei, kept = self._polluted_env()
+        with mock.patch.dict(os.environ, polluted, clear=True):
+            env = ouc_common.clean_child_env({"HTTPS_PROXY": "http://127.0.0.1:41987"})
+            reset = ouc_common.clean_child_env(reset_pyinstaller=True)
+
+        self.assertEqual(env["PATH"], kept)
+        self.assertEqual(env["KEEP_ME"], "yes")
+        self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:41987")
+        for key in (
+            "_PYI_ARCHIVE_FILE",
+            "_PYI_APPLICATION_HOME_DIR",
+            "_PYI_PARENT_PROCESS_LEVEL",
+            "_MEIPASS2",
+            "PYINSTALLER_RESET_ENVIRONMENT",
+        ):
+            self.assertNotIn(key, env)
+        self.assertNotIn(mei.lower(), env["PATH"].lower())
+        self.assertEqual(reset["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+        self.assertNotIn("_PYI_ARCHIVE_FILE", reset)
+
+    def test_run_hidden_passes_the_clean_environment(self) -> None:
+        polluted, mei, kept = self._polluted_env()
+        completed = mock.Mock()
+        with mock.patch.dict(os.environ, polluted, clear=True), mock.patch.object(
+            ouc_common.subprocess, "run", return_value=completed
+        ) as run:
+            ouc_common.run_hidden(["warp-cli", "status"], timeout=3.0)
+
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["PATH"], kept)
+        self.assertNotIn("_PYI_ARCHIVE_FILE", env)
+        self.assertNotIn("_PYI_APPLICATION_HOME_DIR", env)
+        self.assertNotIn(mei.lower(), env["PATH"].lower())
+
+    def test_launch_desktop_uses_clean_environment(self) -> None:
+        polluted, mei, kept = self._polluted_env()
+        api = object.__new__(avatar_ui.AvatarControlApi)
+        with mock.patch.dict(os.environ, polluted, clear=True), mock.patch.object(
+            avatar_ui, "find_opencode_desktop", return_value=r"C:\OpenCode\opencode-desktop.exe"
+        ), mock.patch.object(
+            avatar_ui, "clear_opencode_free_limit", return_value=0
+        ), mock.patch.object(
+            avatar_ui, "service_proxy_wired", return_value=True
+        ), mock.patch.object(
+            avatar_ui.AvatarControlApi, "_ensure_proxy_ready", return_value=True
+        ), mock.patch.object(
+            avatar_ui.subprocess, "Popen"
+        ) as popen:
+            result = api.launch_desktop()
+
+        self.assertTrue(result["ok"])
+        popen.assert_called_once()
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:41987")
+        self.assertEqual(env["PATH"], kept)
+        self.assertNotIn("_PYI_ARCHIVE_FILE", env)
+        self.assertNotIn("_PYI_APPLICATION_HOME_DIR", env)
+        self.assertNotIn(mei.lower(), env["PATH"].lower())
+
+    def test_launch_cli_uses_clean_environment(self) -> None:
+        polluted, _mei, kept = self._polluted_env()
+        api = object.__new__(avatar_ui.AvatarControlApi)
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp)
+            (bin_dir / "opencode.cmd").write_text("@echo off\r\n", encoding="ascii")
+            with mock.patch.dict(os.environ, polluted, clear=True), mock.patch.object(
+                avatar_ui, "_deploy_scripts_and_shims"
+            ), mock.patch.object(
+                avatar_ui, "BIN_DIR", bin_dir
+            ), mock.patch.object(
+                avatar_ui.shutil, "which", return_value=None
+            ), mock.patch.object(
+                avatar_ui.subprocess, "Popen"
+            ) as popen:
+                result = api.launch_cli()
+
+        self.assertTrue(result["ok"])
+        popen.assert_called_once()
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["PATH"], kept)
+        self.assertNotIn("_PYI_ARCHIVE_FILE", env)
+
+    def test_bundled_worker_fallback_resets_pyinstaller_environment(self) -> None:
+        polluted, _mei, kept = self._polluted_env()
+        api = object.__new__(avatar_ui.AvatarControlApi)
+        with tempfile.TemporaryDirectory() as tmp:
+            off_file = Path(tmp) / "workers.off"
+            with mock.patch.dict(os.environ, polluted, clear=True), mock.patch.object(
+                avatar_ui, "_deploy_scripts_and_shims"
+            ), mock.patch.object(
+                avatar_ui.AvatarControlApi, "_clear_run_entries", return_value=[]
+            ), mock.patch.object(
+                avatar_ui, "task_exists", return_value=False
+            ), mock.patch.object(
+                avatar_ui, "_find_pythonw", return_value=None
+            ), mock.patch.object(
+                avatar_ui.sys, "frozen", True, create=True
+            ), mock.patch.object(
+                avatar_ui, "WORKERS_OFF_FILE", off_file
+            ), mock.patch.object(
+                avatar_ui.time, "sleep"
+            ), mock.patch.object(
+                avatar_ui, "assign_process_to_job", return_value=True
+            ), mock.patch.object(
+                avatar_ui.subprocess, "Popen"
+            ) as popen:
+                result = api.toggle_worker("keeper", True)
+
+        self.assertTrue(result["ok"])
+        popen.assert_called_once()
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["PATH"], kept)
+        self.assertEqual(env["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+        self.assertNotIn("_PYI_ARCHIVE_FILE", env)
+        self.assertNotIn("_PYI_APPLICATION_HOME_DIR", env)
+
+    def test_frozen_shims_reset_the_pyinstaller_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            scripts_dir = Path(tmp) / "scripts"
+            bin_dir.mkdir()
+            scripts_dir.mkdir()
+            with mock.patch.object(avatar_ui, "BIN_DIR", bin_dir), mock.patch.object(
+                avatar_ui, "SCRIPTS_DIR", scripts_dir
+            ), mock.patch.object(avatar_ui, "ensure_dirs"), mock.patch.object(
+                avatar_ui.sys, "frozen", True, create=True
+            ), mock.patch.object(avatar_ui.shutil, "which", return_value=None):
+                avatar_ui._deploy_scripts_and_shims()
+
+            text = (bin_dir / "opencode.cmd").read_text(encoding="ascii")
+            self.assertIn('set "PYINSTALLER_RESET_ENVIRONMENT=1"', text)
+
+
 if __name__ == "__main__":
     unittest.main()

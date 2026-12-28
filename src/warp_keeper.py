@@ -23,6 +23,7 @@ from ouc_common import (
     repair_warp_registration,
     run_warp,
     warp_mode,
+    warp_mode_info,
     warp_status,
 )
 from ouc_firewall import install_killswitch, is_killswitch_installed
@@ -37,9 +38,13 @@ PROXY_WATCH_SECONDS = 3.0
 WARP_DOWN_TICKS = 2
 # How often the keeper tries to hand an automatic Tor detour back to WARP.
 AUTO_TOR_PROBE_SECONDS = 240.0
+# A mode change that did not stick must not be retried on every tick: each try
+# can reconnect the tunnel. Wait this long before touching the mode again.
+MODE_DRIFT_RETRY_SECONDS = 300.0
 HEARTBEAT_FILE = KEEPER_LOG_FILE.parent / "heartbeat.txt"
 _PROXY_LOCK = threading.Lock()
 _last_repair = 0.0
+_mode_retry_at = 0.0
 _warp_down_ticks = 0
 _auto_tor_probe_at = 0.0
 _warp_aside_logged = 0.0
@@ -87,6 +92,55 @@ def _active_scope() -> str:
         return default_scope
 
 
+def _scope_for_operation_mode(mode: str) -> str:
+    if mode == "proxy":
+        return "isolated"
+    if mode == "warp":
+        return "tun"
+    return ""
+
+
+def _reconcile_scope_with_locked_mode(warp_bin: str, scope: str) -> str:
+    """Align the saved scope with a WARP client that owns operation_mode.
+
+    The Cloudflare WARP desktop app can pin operation_mode (the GUI's Warp /
+    TUN mode). In that state ``warp-cli mode proxy`` reports success, drops the
+    tunnel to reconnect, and is immediately overwritten. Chasing that drift on
+    every tick is a reconnect loop, so accept the mode the client owns and
+    persist the matching scope once.
+    """
+    try:
+        current_mode, source = warp_mode_info(warp_bin=warp_bin)
+    except Exception:
+        return scope
+    if source != "consumer_overrides":
+        return scope
+    actual_scope = _scope_for_operation_mode(current_mode)
+    if not actual_scope or actual_scope == scope:
+        return scope
+    try:
+        from proxy_chain import get_egress_config, set_egress_config
+
+        cfg = get_egress_config()
+        target_mode = str(cfg.get("mode", "warp"))
+        if target_mode not in ("warp", "clean"):
+            return scope
+        set_egress_config(
+            target_mode,
+            custom_proxy=str(cfg.get("custom_proxy", "127.0.0.1:10808")),
+            custom_type=str(cfg.get("custom_type", "socks5")),
+            warp_scope=actual_scope,
+        )
+    except Exception:
+        return scope
+    append_log(
+        KEEPER_LOG_FILE,
+        f"WARP client owns operation mode ({current_mode} via consumer_overrides) - "
+        f"scope aligned {scope} -> {actual_scope}",
+    )
+    return actual_scope
+
+
 def _wait_connected(warp_bin: str, attempts: int = 10) -> bool:
     for _ in range(attempts):
         time.sleep(1.0)
@@ -113,14 +167,14 @@ def _registration_missing(raw: str) -> bool:
 
 def ensure_connected(warp_bin: str | None = None) -> bool:
     """Keep the WARP tunnel connected without resetting a healthy session."""
-    global _last_repair
+    global _last_repair, _mode_retry_at
 
     if not warp_bin:
         warp_bin = find_warp_cli()
     if not warp_bin:
         return False
 
-    scope = _active_scope()
+    scope = _reconcile_scope_with_locked_mode(warp_bin, _active_scope())
     desired_mode = "proxy" if scope == "isolated" else "warp"
     connected, _mode, raw = warp_status(warp_bin=warp_bin, force=True)
     if connected:
@@ -129,12 +183,25 @@ def ensure_connected(warp_bin: str | None = None) -> bool:
             return True
         # The selected scope changed while the tunnel stayed up. Apply the
         # mode before returning so the isolated proxy port is actually bound.
+        now = time.monotonic()
+        if now < _mode_retry_at:
+            return True
         append_log(
             KEEPER_LOG_FILE,
             f"operation mode drift ({current_mode} -> {desired_mode}) - applying selected scope",
         )
-        ensure_warp_mode(warp_bin, scope)
+        if not ensure_warp_mode(warp_bin, scope):
+            # The mode request did not take effect. Leave the connected tunnel
+            # alone instead of falling through and reconnecting it every tick.
+            _mode_retry_at = now + MODE_DRIFT_RETRY_SECONDS
+            append_log(
+                KEEPER_LOG_FILE,
+                f"operation mode drift could not be applied - leaving the connected "
+                f"tunnel alone and retrying in {int(MODE_DRIFT_RETRY_SECONDS)}s",
+            )
+            return True
         if _wait_connected(warp_bin, 8):
+            _mode_retry_at = 0.0
             return True
         _, _, raw = warp_status(warp_bin=warp_bin, force=True)
 

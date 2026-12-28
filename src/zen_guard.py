@@ -183,28 +183,55 @@ def _prune(state: dict) -> None:
 
 
 def _dispatch_auto_resume(state: dict) -> None:
-    """After a new IP: send 'continue' to every chat that hit the limit, not just the latest one."""
+    """After a new IP: send 'continue' only to chats still sitting on the limit error."""
     try:
-        from auto_resume import resume_active_session, is_auto_resume_enabled, clear_opencode_free_limit
+        from auto_resume import (
+            clear_opencode_free_limit,
+            is_auto_resume_enabled,
+            resume_active_session,
+            session_wall_status,
+        )
 
         # Always clear client-side free-limit locks immediately upon rotation
         clear_opencode_free_limit()
 
         sids = _resumable(state)
-        if is_auto_resume_enabled():
-            time.sleep(1.5)
-            ok, res_msg = resume_active_session(sids or None)
-            outcome = "sent" if ok else "not sent"
-            append_log(GUARD_LOG_FILE, f"[auto-resume] {outcome} -> {res_msg}")
-        else:
+        pending = state.setdefault("pending", {})
+        if not is_auto_resume_enabled():
             append_log(
                 GUARD_LOG_FILE,
                 "[auto-resume] resume is turned off in the dashboard - no 'continue' was sent",
             )
-        now = time.time()
+            now = time.time()
+            for sid in sids:
+                state.setdefault("resumed", {})[sid] = now
+                pending.pop(sid, None)
+            _prune(state)
+            _save_state(state)
+            return
+
+        verified: list[str] = []
+        skipped: list[str] = []
         for sid in sids:
+            status = session_wall_status(sid, db_path=OPENCODE_DB_FILE)
+            if status == "stuck":
+                verified.append(sid)
+            else:
+                skipped.append(f"{sid[:12]}: skipped ({status})")
+                pending.pop(sid, None)
+
+        if verified:
+            time.sleep(1.5)
+        ok, res_msg = resume_active_session(verified or None, db_path=OPENCODE_DB_FILE)
+        if skipped:
+            res_msg = f"{res_msg} | {'; '.join(skipped)}"
+        outcome = "sent" if ok else "not sent"
+        append_log(GUARD_LOG_FILE, f"[auto-resume] {outcome} -> {res_msg}")
+
+        now = time.time()
+        for sid in verified:
             state.setdefault("resumed", {})[sid] = now
-            (state.get("pending") or {}).pop(sid, None)
+            pending.pop(sid, None)
         _prune(state)
         _save_state(state)
     except Exception as exc:
@@ -212,49 +239,21 @@ def _dispatch_auto_resume(state: dict) -> None:
 
 
 def _sessions_stuck_on_wall(now: float | None = None) -> list[str]:
-    """Chats whose newest message is the free-limit error itself.
+    """Chats whose newest turn is still the free-limit error itself.
 
-    OpenCode stores a failed request as a message with ``finish`` set to
-    ``error``, so that field is what separates a real wall from a chat that
-    merely mentions one. Only the session's newest message counts: if the user
-    typed again afterwards, the chat is not stuck, it is waiting for an answer.
+    OpenCode stores a failed request as an ``assistant`` error row followed by
+    an ``idle`` row with ``outcome='failed'``; both carry the structured error.
+    Only the newest user/assistant/idle row counts, so a chat the user already
+    retried, a chat that finished, or a chat stopped on a different error is
+    never queued for another 'continue'.
     """
     now = time.time() if now is None else now
-    if not OPENCODE_DB_FILE.is_file():
-        return []
-    cutoff_ms = int((now - STUCK_LOOKBACK) * 1000)
-    stuck: list[str] = []
     try:
-        import sqlite3
+        from auto_resume import stuck_sessions_since
 
-        con = sqlite3.connect(f"file:{OPENCODE_DB_FILE.as_posix()}?mode=ro", uri=True, timeout=3.0)
+        return stuck_sessions_since(now - STUCK_LOOKBACK, db_path=OPENCODE_DB_FILE)
     except Exception:
         return []
-    try:
-        rows = con.execute(
-            "SELECT DISTINCT m.session_id FROM session_message AS m "
-            "JOIN session_v2 AS s ON s.id = m.session_id "
-            "WHERE s.time_archived IS NULL AND m.time_created >= ? "
-            "AND json_extract(m.data, '$.finish') = 'error' "
-            "AND m.data LIKE '%FreeUsageLimitError%'",
-            (cutoff_ms,),
-        ).fetchall()
-        for (session_id,) in rows:
-            newest = con.execute(
-                "SELECT json_extract(data, '$.finish') FROM session_message "
-                "WHERE session_id = ? ORDER BY time_created DESC LIMIT 1",
-                (session_id,),
-            ).fetchone()
-            if newest and newest[0] == "error":
-                stuck.append(str(session_id))
-    except Exception:
-        return []
-    finally:
-        try:
-            con.close()
-        except Exception:
-            pass
-    return stuck
 
 
 def _rescue_stuck_sessions(state: dict, now: int | None = None) -> int:

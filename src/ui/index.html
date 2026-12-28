@@ -167,6 +167,12 @@
     flex: 0 0 auto;
   }
   .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(55, 211, 155, 0.12); }
+  .dot {
+    transition: background-color 250ms ease, box-shadow 250ms ease, transform 250ms ease, opacity 250ms ease;
+  }
+  .btn, .tag {
+    transition: background-color 220ms ease, border-color 220ms ease, color 220ms ease, box-shadow 220ms ease, opacity 220ms ease, transform 180ms ease;
+  }
   .dot.warn { background: var(--warn); box-shadow: 0 0 0 3px rgba(224, 178, 60, 0.12); }
   .dot.bad { background: var(--bad); box-shadow: 0 0 0 3px rgba(240, 97, 109, 0.12); }
   .dot.spin { background: var(--info); animation: pulse 1.1s ease-in-out infinite; }
@@ -1266,9 +1272,12 @@
         <div class="metric-sub">
           <select id="edgeSelect" class="edge-select"
                   data-tip-title="Edge selection mode"
-                  data-tip-body="Choose Auto-random to rotate per session or hop, or pin one IPv6 AAAA edge from the live DNS pool.">
+                  data-tip-body="Choose Auto-random to rotate per session or hop, or pin one IPv6 AAAA edge from the validated health pool.">
             <option value="auto">Auto-random edge</option>
           </select>
+        </div>
+        <div class="metric-sub">
+          <span id="edgeHealthSummary">Edge health: waiting for validation</span>
         </div>
       </div>
 
@@ -1365,10 +1374,10 @@
 
           <div class="ctrl-row"
                data-tip-title="Auto-resume on bypass"
-               data-tip-body="After a successful rotation, reloads the OpenCode window and sends a continue prompt through the CLI or keyboard input.">
+               data-tip-body="After a successful rotation, sends 'continue' only to chats whose newest turn is still the limit error. Finished, active, or differently-errored chats are never touched.">
             <div class="ctrl-info">
               <div class="ctrl-title">Auto-resume <span id="autoResumeTag" class="tag ok">Active</span></div>
-              <div class="ctrl-desc">Sends continue after a rotation when the window can be focused</div>
+              <div class="ctrl-desc">Continues only chats still waiting on the limit error</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="chkAutoResume" checked />
@@ -1779,6 +1788,31 @@
     }
     sel.value = desired.includes(ln.edge_override) ? ln.edge_override : "auto";
 
+    const eh = ln.edge_health || {};
+    const ehEl = $("edgeHealthSummary");
+    if (ehEl) {
+      const gate = eh.gate || {};
+      if (gate.ok === false) {
+        const label = eh.gate_label || gate.reason || "WARP not healthy";
+        const inactive = gate.reason === "warp_scope_isolated" || String(gate.reason || "").startsWith("egress_");
+        ehEl.textContent = `${inactive ? "Edge pinning off" : "Validation paused"}: ${label}`;
+      } else if (eh.total) {
+        const age = eh.age_seconds;
+        const ageText = age === null || age === undefined
+          ? "never"
+          : age < 60 ? `${age}s ago` : `${Math.floor(age / 60)}m ago`;
+        const parts = [`${eh.healthy_count || 0}/${eh.total} healthy`, `checked ${ageText}`];
+        if (eh.stale) parts.push("stale");
+        if ((eh.unhealthy || []).length) parts.push(`${eh.unhealthy.length} failed`);
+        ehEl.textContent = parts.join(" · ");
+      } else {
+        ehEl.textContent = "No validated edge pool yet";
+      }
+      const details = (eh.unhealthy_detail || []).slice(0, 5)
+        .map((item) => `${item.addr}: ${item.error || "probe failed"}`);
+      ehEl.title = details.join("\n");
+    }
+
     // Card 4: Stats & DB
     setTag($("hopsTag"), `${st.hops} hop${st.hops === 1 ? "" : "s"}`, "ok");
     $("dbSummary").textContent = `${st.db.projects} projects • ${st.db.sessions} chats`;
@@ -2108,8 +2142,8 @@
       }
     });
   };
-  $("btnLaunchDesktop").onclick = () => runAction("btnLaunchDesktop", () => window.pywebview.api.launch_desktop(), "Launching...");
-  $("btnLaunchCli").onclick = () => runAction("btnLaunchCli", () => window.pywebview.api.launch_cli(), "Opening...");
+  $("btnLaunchDesktop").onclick = () => { triggerFastPoll(6000); runAction("btnLaunchDesktop", () => window.pywebview.api.launch_desktop(), "Launching..."); };
+  $("btnLaunchCli").onclick = () => { triggerFastPoll(6000); runAction("btnLaunchCli", () => window.pywebview.api.launch_cli(), "Opening..."); };
   $("btnCopyDiag").onclick = () => runAction("btnCopyDiag", async () => {
     const res = await window.pywebview.api.get_diagnostics();
     if (res && res.ok && res.text && navigator.clipboard) {
@@ -2118,8 +2152,9 @@
     }
     return res || { ok: false, message: "Could not collect diagnostics." };
   }, "Collecting...");
-  $("btnHop").onclick = () => runAction("btnHop", () => window.pywebview.api.hop_now(), "Rotating egress...");
+  $("btnHop").onclick = () => { triggerFastPoll(8000); runAction("btnHop", () => window.pywebview.api.hop_now(), "Rotating egress..."); };
   $("btnWarpToggle").onclick = () => {
+    triggerFastPoll(6000);
     const conn = state && state.warp && state.warp.connected;
     runAction("btnWarpToggle", () => conn ? window.pywebview.api.warp_disconnect() : window.pywebview.api.warp_connect(), conn ? "Disconnecting..." : "Connecting...");
   };
@@ -2198,11 +2233,19 @@
   };
 
   let isPollerStarted = false;
+  let _fastPollUntil = 0;
+  function triggerFastPoll(durationMs = 6000) {
+    _fastPollUntil = Math.max(_fastPollUntil, Date.now() + durationMs);
+  }
   function startLifecycle() {
     if (isPollerStarted) return;
     isPollerStarted = true;
-    refresh(true);
-    setInterval(() => refresh(false), 3000);
+    const tick = async () => {
+      await refresh(false);
+      const delay = Date.now() < _fastPollUntil ? 500 : 2500;
+      setTimeout(tick, delay);
+    };
+    refresh(true).finally(() => setTimeout(tick, 2500));
   }
 
   // Handle immediate injection, pywebviewready event, and fallback interval

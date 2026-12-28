@@ -26,8 +26,10 @@ IPv4, per UTC day, counted in requests.
 
 So Switchback changes the address. When the client logs a free-limit error the
 guard rotates the route, deletes the lockout row OpenCode Desktop writes into
-`drafts.sqlite`, reloads the window and sends `continue`. History stays where it
-is; only the two lockout keys are touched.
+`drafts.sqlite`, and sends `continue` only to chats whose newest turn is still
+the free-limit error in `opencode.db`. It never types into the focused window or
+guesses the latest session, so finished and active chats are left alone. History
+stays where it is; only the two lockout keys are touched.
 
 That is the whole trick, and it is worth knowing where it stops working: if two
 confirmed new addresses both come back walled, the allowance is not following
@@ -71,6 +73,19 @@ are blocked or throttled. Ping test, pick the lowest number, apply. If WARP
 reports `CF_HAPPY_EYEBALLS_MITM_FAILURE`, this is the fix, along with resetting
 the tunnel keys.
 
+**Edge health.** Pinned edges are not taken from a DNS answer or a built-in
+seed on faith. Discovery collects IPv6 candidates through DoH and system DNS,
+then each candidate must pass a TCP connect, a TLS handshake with the
+`opencode.ai` SNI, and a `/cdn-cgi/trace` reply before it enters the healthy
+pool. Seed addresses only bootstrap the first check and are labelled as seeds
+until they pass. Results are cached for 5 minutes in `lane/edge_pool.json`, and
+the Proxy tab shows how many edges are healthy and how old the check is.
+Validation is paused while WARP is unhealthy, and skipped entirely for isolated
+WARP, Tor, and custom egress because those paths do not pin Cloudflare edges.
+Runtime dial failures cool an edge down for 2 minutes without poisoning the
+validation cache; Re-roll and a prefix change pick from the healthy pool and
+trigger a background refresh.
+
 **Tor.** Start the daemon from the tab, or let it attach to Tor Browser on
 `9150`. Rotation is `SIGNAL NEWNYM` and a wait for a different exit address.
 Shared exits are often already spent, which is why a fast wall on Tor is
@@ -92,8 +107,9 @@ and the token flow live in [relay/README.md](relay/README.md).
   the route change.
 - **Desktop App Proxy** points the OpenCode desktop app at this proxy and clears
   the lockout rows after a successful rotation.
-- **Auto-Resume** sends `continue` to the chat that was waiting. On by default;
-  turn it off if you would rather press it yourself.
+- **Auto-Resume** sends `continue` only to chats verified as still waiting on
+  the limit error; finished or active chats are skipped. On by default; turn it
+  off if you would rather press it yourself.
 - **Strict mode** fails a request instead of falling back to a direct
   connection. Leave it off unless a leaked request is worse than a failed one.
 - **Auto-Repair** is on and only does safe things: start a stopped proxy,
@@ -114,7 +130,8 @@ lockout and continues the chats that were waiting. `Try now` forces one more
 address if you want to test it.
 
 A reboot or a fresh start is handled too. On launch the guard looks for chats
-whose last message is the limit error and queues them.
+whose newest turn is still the limit error and queues them; a chat that already
+continued or finished is not queued.
 
 This is address rotation. It gets a fresh bucket when the provider hands one
 out; it does not invent capacity that is not there. If every address you can
@@ -154,6 +171,8 @@ already stopped reading is not counted against the route.
 
 **`503` from the proxy.** The selected edge or the tunnel is not answering.
 `Fix WARP (Reset Keys)` if the tunnel is down, `Re-roll` if only the edge is.
+If the Proxy tab reports that validation is paused, repair the WARP tunnel
+first; the edge cache is left alone until WARP is healthy again.
 
 **WARP stuck on `Connecting...`.** Usually dropped UDP or stale keys. Reset the
 keys, then pin an endpoint from the Clean Endpoint tab (port 2408 or 500).
@@ -222,7 +241,8 @@ selects proxy or TUN; the installer picks proxy because a VPS that loses its
 default route loses your SSH session with it.
 
 `opencode-unlimited-doctor` checks the proxy modules, WARP's port, the shim,
-both units, the kill-switch when TUN is on, and stale pause files.
+both units, the kill-switch when TUN is on, stale pause files, and the edge
+health cache (healthy count, age, failed/seed edges, and the current edge).
 
 ## Build and test
 

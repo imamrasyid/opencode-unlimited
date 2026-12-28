@@ -98,6 +98,38 @@ for; the bind was never what made the tunnel work.
 A scope that genuinely needs a hard pin still gets one, and `_local_address_stale`
 plus `_wait_for_new_local_v6` refresh the cached address once when it does.
 
+## Edge pool and health
+
+`edge_pool.py` owns edge selection evidence. The lifecycle is strictly:
+
+1. **Discover** candidates from DoH and system DNS. The fixed seed list is only
+   an untrusted bootstrap set, tagged `seed`; it is never merged into the live
+   discovery answer and never healthy until it is probed.
+2. **Validate** each candidate in parallel (bounded workers, 5 s timeout) with
+   a real TCP connect, a TLS handshake using the `opencode.ai` SNI, and an HTTP
+   `/cdn-cgi/trace` request to that exact IPv6 address. A 2xx response records
+   the trace status, colo, egress IP, latency, and probe time.
+3. **Cache** the result atomically in `lane/edge_pool.json` with a 5 minute TTL.
+   The proxy reads this cache synchronously at startup; it never blocks startup
+   on discovery or probing. With no cache, startup may only use the seed list as
+   a labelled bootstrap candidate.
+4. **Runtime feedback** records dial successes, dial failures, and stream resets
+   per edge. A failed edge cools down for 2 minutes and is skipped by the proxy
+   and by `summary()`, without rewriting its validated status.
+
+Validation is gated on the active route: it runs only when egress is `warp` or
+`clean`, the WARP scope is not `isolated`, and `get_warp_local_v6()` reports a
+live TUN address. When the gate is closed nothing is probed, no edge is marked
+bad, and the existing cache is left untouched. Isolated WARP uses its own SOCKS
+listener on 40000, and Tor/custom routes do not pin Cloudflare edges at all.
+
+`_WarpState` picks the active edge and failover list from the validated healthy
+pool. Re-roll and a prefix change select from the healthy cache and request a
+background refresh; the proxy also runs a periodic refresh thread that adopts a
+new healthy pool without overriding an explicit pin. The dashboard exposes the
+same summary as `lane.edge_health`, and `doctor.py` prints the cache health,
+failing/seed edges, and current edge from the same JSON file.
+
 ## Rotation
 
 A wall is a response that says the free allowance is spent. Two sources, both
@@ -170,6 +202,9 @@ Everything lives under one root so an uninstall can find all of it.
 | `lane/egress_mode.json` | active mode and its options |
 | `lane/proxy_status.json` | live tunnel count, recent events, last error |
 | `lane/relay_wall.json` | last wall the relay saw |
+| `lane/edge_pool.json` | validated edge health cache, probe metrics, runtime feedback |
+| `lane/edge_override.txt`, `lane/edge_reroll` | pinned edge preference and manual re-roll trigger |
+| `lane/last_edge.txt` | edge the proxy last pinned |
 | `lane/client_patch.json` | provider entry as it was before the first wire |
 | `lane/workers_off.flag` | user stopped the lane on purpose |
 | `keeper.pause` | lease written while a rotation is in progress |
@@ -191,6 +226,10 @@ never imports a half-written file. Nothing runs during the swap.
    `relay.log`, `proxy_status.json`.
 7. Fallback dials are recorded, because a wall measured over a fallback says
    nothing about the address the lane is rotating.
+8. Seeds are bootstrap candidates, never trusted edges. Only a successful
+   TCP+TLS `/cdn-cgi/trace` probe places an edge in the healthy pool.
+9. Validation and negative runtime feedback are gated on a healthy WARP TUN
+   route; an unhealthy tunnel or isolated/side route never poisons the cache.
 
 ## Failure modes
 
@@ -203,6 +242,8 @@ never imports a half-written file. Nothing runs during the swap.
 | rotation never happens while browsing | a hot log keeps the quiet window open | quiet cap, urgent wall path |
 | lane parks for hours | waiting for the UTC reset after a wall | bounded breather instead |
 | no recovery after permissions change | mutex still held by a dead process | `is_mutex_held` checks and kill paths |
+| pinned edge black-holes every request | dead seed or expired edge kept forever | `edge_pool.py` probe, TTL cache, runtime cooldown |
+| edge health suddenly all red while tunnel flaps | probing/counting failures without a live WARP route | `health_gate()` pauses validation and negative feedback |
 
 ## Tests
 
@@ -213,6 +254,9 @@ for this document:
   snapshot case, and a config that must not be touched
 - `test_reliability.py` covers edge failover, the bind-free TUN path, and the
   free-wall latch
+- `test_edge_pool.py` covers discovery/validation, the WARP health gate, TTL
+  cache, runtime feedback, proxy/UI integration, and doctor output
+- `test_egress_modes.py` covers mode ownership and the keeper's drift handling
 - `test_guard_pause.py` covers what blocks a rotation and what does not
 
 ## Where to change what
@@ -221,6 +265,7 @@ for this document:
 |---|---|
 | a new egress mode | `proxy_chain.py`, then `_open_upstream` |
 | how a connection is dialled | `zen_proxy.py` |
+| edge discovery, validation, health cache | `edge_pool.py` |
 | when a wall triggers work | `zen_guard.py` |
 | what the client is told at the transport | `zen_relay.py` |
 | install, tasks, service wiring | `avatar_ui.py` |

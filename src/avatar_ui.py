@@ -30,6 +30,7 @@ _BUNDLE = _bundle_dir()
 if str(_BUNDLE) not in sys.path:
     sys.path.insert(0, str(_BUNDLE))
 
+import edge_pool
 import psutil
 import webview
 
@@ -52,6 +53,7 @@ from ouc_common import (
     acquire_single_instance_mutex,
     append_log,
     assign_process_to_job,
+    clean_child_env,
     create_kill_on_close_job,
     ensure_dirs,
     focus_existing_window,
@@ -77,6 +79,7 @@ from ouc_common import (
     service_proxy_wired,
     task_enabled,
     task_exists,
+    warp_mode_info,
     warp_registration_healthy,
     warp_status,
 )
@@ -86,6 +89,7 @@ WINDOW_TITLE = "Switchback v5.0 - Made by Avatar"
 DETACHED_PROCESS = 0x00000008
 _WORKER_FILES = (
     "ouc_common.py",
+    "edge_pool.py",
     "ouc_firewall.py",
     "zen_relay.py",
     "zen_proxy.py",
@@ -198,6 +202,35 @@ def _port_open(port: int) -> bool:
             return True
     except OSError:
         return False
+
+
+def _edge_health_summary() -> dict:
+    """Read the edge health cache fresh for the UI, never trusting seeds."""
+    try:
+        return edge_pool.summary(lane_dir=LANE_DIR)
+    except Exception as exc:
+        return {
+            "healthy": [],
+            "validated": [],
+            "unhealthy": [],
+            "unhealthy_detail": [],
+            "runtime_failed": [],
+            "seed_failures": [],
+            "healthy_count": 0,
+            "validated_count": 0,
+            "unhealthy_count": 0,
+            "total": 0,
+            "checked_at": None,
+            "age_seconds": None,
+            "fresh": False,
+            "stale": False,
+            "has_cache": False,
+            "ttl_seconds": int(edge_pool.HEALTH_TTL_SECONDS),
+            "gate": {"ok": False, "reason": "error"},
+            "gate_ok": False,
+            "gate_reason": "error",
+            "gate_label": f"edge health unavailable: {exc}",
+        }
 
 
 def _restore_client_provider() -> bool:
@@ -411,13 +444,14 @@ def _deploy_scripts_and_shims() -> dict[str, str]:
             _write_cmd_wrapper(BIN_DIR / name, content)
     elif getattr(sys, "frozen", False):
         exe = sys.executable
+        reset = 'set "PYINSTALLER_RESET_ENVIRONMENT=1"\r\n'
         wrappers = {
-            "opencode.cmd": f'@echo off\r\n"{exe}" --lane %*\r\nexit /b %ERRORLEVEL%\r\n',
-            "opencode-desktop.cmd": f'@echo off\r\nstart "" "{exe}" --lane --ouc-desktop %*\r\n',
-            "opencode-unlimited-hop.cmd": f'@echo off\r\n"{exe}" --hop %*\r\nexit /b %ERRORLEVEL%\r\n',
-            "opencode-unlimited-doctor.cmd": f'@echo off\r\n"{exe}" --doctor %*\r\nexit /b %ERRORLEVEL%\r\n',
-            "opencode-unlimited-keeper.cmd": f'@echo off\r\n"{exe}" --worker keeper\r\nexit /b %ERRORLEVEL%\r\n',
-            "opencode-unlimited-guard.cmd": f'@echo off\r\n"{exe}" --worker guard\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode.cmd": f'@echo off\r\n{reset}"{exe}" --lane %*\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode-desktop.cmd": f'@echo off\r\n{reset}start "" "{exe}" --lane --ouc-desktop %*\r\n',
+            "opencode-unlimited-hop.cmd": f'@echo off\r\n{reset}"{exe}" --hop %*\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode-unlimited-doctor.cmd": f'@echo off\r\n{reset}"{exe}" --doctor %*\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode-unlimited-keeper.cmd": f'@echo off\r\n{reset}"{exe}" --worker keeper\r\nexit /b %ERRORLEVEL%\r\n',
+            "opencode-unlimited-guard.cmd": f'@echo off\r\n{reset}"{exe}" --worker guard\r\nexit /b %ERRORLEVEL%\r\n',
         }
         for name, content in wrappers.items():
             _write_cmd_wrapper(BIN_DIR / name, content)
@@ -774,9 +808,11 @@ class AvatarControlApi:
 
     def _refresh_pool_async(self) -> None:
         def _run() -> None:
-            pool = fetch_opencode_aaaa_pool()
-            if pool:
-                self._edge_pool = pool
+            try:
+                result = edge_pool.refresh_pool(lane_dir=LANE_DIR, force=True)
+                self._edge_pool = list(result.get("healthy") or [])
+            except Exception:
+                pass
 
         threading.Thread(target=_run, daemon=True).start()
 
@@ -904,6 +940,9 @@ class AvatarControlApi:
             val = override_file.read_text(encoding="utf-8").strip()
             if val:
                 edge_override = val
+        edge_health = _edge_health_summary()
+        validated_pool = list(edge_health.get("healthy") or [])
+        self._edge_pool = validated_pool
 
         svc_wired = service_proxy_wired()
 
@@ -955,7 +994,8 @@ class AvatarControlApi:
             "lane": {
                 "pinned_edge": pinned_edge,
                 "edge_override": edge_override,
-                "edge_pool": self._edge_pool,
+                "edge_pool": validated_pool,
+                "edge_health": edge_health,
                 "strict_mode": (LANE_DIR / "strict_proxy.flag").is_file(),
                 "cli_path": cli_path,
                 "desktop_path": desktop_path,
@@ -1006,6 +1046,7 @@ class AvatarControlApi:
             path_wired=state["lane"]["path_wired"],
             proxy=proxy,
             net_errors=recent_errors,
+            edge_health=edge_health,
         )
         return state
 
@@ -1031,6 +1072,7 @@ class AvatarControlApi:
         path_wired: bool = False,
         proxy: dict | None = None,
         net_errors: list[str] | None = None,
+        edge_health: dict | None = None,
     ) -> dict:
         """Summarise the live state as a short list of plain-language problems with one-click fixes."""
         issues: list[dict] = []
@@ -1195,6 +1237,20 @@ class AvatarControlApi:
                 fix,
                 label,
             )
+
+        if mode in ("warp", "clean") and isinstance(edge_health, dict):
+            edge_gate = edge_health.get("gate") or {}
+            edge_total = int(edge_health.get("total") or 0)
+            edge_healthy = int(edge_health.get("healthy_count") or 0)
+            if edge_gate.get("ok") and edge_total > 0 and edge_healthy == 0:
+                add(
+                    "bad",
+                    "No Cloudflare edge is answering",
+                    f"All {edge_total} validated edge candidates failed their trace probe. "
+                    "Press Repair to rebuild the WARP route, then Re-roll to validate a fresh edge.",
+                    "repair_warp",
+                    "Repair",
+                )
 
         if guard_free_wall and guard_free_wall > time.time():
             reset = time.strftime("%H:%M", time.localtime(guard_free_wall))
@@ -1424,15 +1480,37 @@ class AvatarControlApi:
         from proxy_chain import get_egress_config, set_egress_config
         cfg = get_egress_config()
         clean_scope = "tun" if scope.lower().strip() == "tun" else "isolated"
+        warp = find_warp_cli()
+        mode = str(cfg.get("mode", "warp"))
+        if warp and mode in ("warp", "clean"):
+            try:
+                current_mode, source = warp_mode_info(warp)
+            except Exception:
+                current_mode, source = "", ""
+            wanted_mode = "proxy" if clean_scope == "isolated" else "warp"
+            if source == "consumer_overrides" and current_mode and current_mode != wanted_mode:
+                actual_scope = "isolated" if current_mode == "proxy" else "tun"
+                actual_label = (
+                    "App-Only (Isolated Proxy)"
+                    if actual_scope == "isolated"
+                    else "Full System TUN"
+                )
+                return {
+                    "ok": False,
+                    "scope": actual_scope,
+                    "message": (
+                        f"Cloudflare WARP client controls operation mode ({current_mode}); "
+                        f"cannot switch to {clean_scope}. Keep {actual_label} or change "
+                        "the Mode setting in the Cloudflare WARP app first."
+                    ),
+                }
         changed = str(cfg.get("warp_scope", "")) != clean_scope
         set_egress_config(
-            mode=cfg.get("mode", "warp"),
+            mode=mode,
             custom_proxy=cfg.get("custom_proxy", "127.0.0.1:10808"),
             custom_type=cfg.get("custom_type", "socks5"),
             warp_scope=clean_scope,
         )
-        warp = find_warp_cli()
-        mode = str(cfg.get("mode", "warp"))
         if warp and changed and mode in ("warp", "clean"):
             if not warp_registration_healthy(warp):
                 repair_warp_registration(warp, 3)
@@ -1771,6 +1849,7 @@ class AvatarControlApi:
                 [pyw, str(SCRIPTS_DIR / script_name)],
                 creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS,
                 close_fds=True,
+                env=clean_child_env(),
             )
             assign_process_to_job(proc, _get_worker_job())
             time.sleep(1.0)
@@ -1783,6 +1862,7 @@ class AvatarControlApi:
                 [sys.executable, "--worker", worker_flag],
                 creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS,
                 close_fds=True,
+                env=clean_child_env(reset_pyinstaller=True),
             )
             assign_process_to_job(proc, _get_worker_job())
             time.sleep(1.0)
@@ -2053,7 +2133,15 @@ class AvatarControlApi:
         else:
             exe, params = sys.executable, f"--firewall {action}"
 
-        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 0)
+        prior_reset = os.environ.get("PYINSTALLER_RESET_ENVIRONMENT")
+        os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        try:
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 0)
+        finally:
+            if prior_reset is None:
+                os.environ.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
+            else:
+                os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = prior_reset
         if rc <= 32:
             return {"ok": False, "message": "UAC prompt was declined or failed."}
         for _ in range(12):
@@ -2198,9 +2286,45 @@ class AvatarControlApi:
         return {"ok": True, "message": f"Edge pinning set to: {clean}"}
 
     def refresh_edge_pool(self) -> dict:
-        pool = fetch_opencode_aaaa_pool()
+        try:
+            result = edge_pool.refresh_pool(lane_dir=LANE_DIR, force=True)
+        except Exception as exc:
+            health = _edge_health_summary()
+            return {
+                "ok": False,
+                "pool": [],
+                "health": health,
+                "message": f"Edge validation failed: {exc}",
+            }
+        pool = list(result.get("healthy") or [])
         self._edge_pool = pool
-        return {"ok": True, "pool": pool, "message": f"Found {len(pool)} live opencode.ai IPv6 edges."}
+        health = _edge_health_summary()
+        gate = result.get("gate") or {}
+        if result.get("refreshed"):
+            total = int(result.get("total") or len(pool))
+            return {
+                "ok": True,
+                "pool": pool,
+                "health": health,
+                "message": (
+                    f"Validated {len(pool)}/{total} opencode.ai IPv6 edges "
+                    f"({len(pool)} healthy)."
+                ),
+            }
+        if result.get("error"):
+            return {
+                "ok": False,
+                "pool": pool,
+                "health": health,
+                "message": f"Edge validation failed: {result['error']}",
+            }
+        label = str(result.get("gate_label") or gate.get("reason") or "validation skipped")
+        return {
+            "ok": False,
+            "pool": pool,
+            "health": health,
+            "message": f"Edge validation skipped: {label}.",
+        }
 
     def deep_reset_identity(self) -> dict:
         """Deep clean transient caches & rotate network identity without touching user chats/sessions."""
@@ -2304,6 +2428,7 @@ class AvatarControlApi:
             "desktop_path": find_opencode_desktop(),
             "cli_path": find_opencode_cli(),
             "relay_budget": budget,
+            "edge_health": _edge_health_summary(),
             "keeper_log_tail": _tail(KEEPER_LOG_FILE),
             "guard_log_tail": _tail(GUARD_LOG_FILE),
         }
@@ -2337,27 +2462,24 @@ class AvatarControlApi:
         already_wired = service_proxy_wired()
         if not already_wired:
             self.toggle_desktop_service_proxy(True)
-        env = os.environ.copy()
         proxy_url = f"http://127.0.0.1:{SERVICE_PROXY_PORT}"
-        env["HTTPS_PROXY"] = proxy_url
-        env["HTTP_PROXY"] = proxy_url
-        env["NO_PROXY"] = "127.0.0.1,localhost,::1"
-        args_str = f"--proxy-server={proxy_url} --proxy-bypass-list=127.0.0.1;localhost;::1;*.local"
-        launched = False
-        if sys.platform == "win32" and hasattr(os, "startfile"):
-            try:
-                os.startfile(desktop, arguments=args_str)
-                launched = True
-            except Exception:
-                pass
-        if not launched:
-            flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) if sys.platform == "win32" else 0
+        env = clean_child_env(
+            {
+                "HTTPS_PROXY": proxy_url,
+                "HTTP_PROXY": proxy_url,
+                "NO_PROXY": "127.0.0.1,localhost,::1",
+            }
+        )
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) if sys.platform == "win32" else 0
+        try:
             subprocess.Popen(
                 [desktop, f"--proxy-server={proxy_url}", "--proxy-bypass-list=127.0.0.1;localhost;::1;*.local"],
                 env=env,
                 creationflags=flags,
                 close_fds=False if sys.platform == "win32" else True,
             )
+        except Exception as exc:
+            return {"ok": False, "message": f"Could not launch OpenCode Desktop: {exc}"}
         return {"ok": True, "message": "Launched OpenCode Desktop through WARP IPv6 lane."}
 
     def fix_opencode_service(self) -> dict:
@@ -2431,13 +2553,19 @@ class AvatarControlApi:
             return {"ok": False, "message": "opencode CLI shim not ready; run Install / Repair first."}
         wt = shutil.which("wt.exe")
         use_close_fds = False if sys.platform == "win32" else True
+        env = clean_child_env()
         if wt:
-            subprocess.Popen([wt, "cmd.exe", "/k", str(shim)], close_fds=use_close_fds)
+            subprocess.Popen(
+                [wt, "cmd.exe", "/k", str(shim)],
+                close_fds=use_close_fds,
+                env=env,
+            )
         else:
             subprocess.Popen(
                 ["cmd.exe", "/c", "start", "Switchback CLI", "cmd.exe", "/k", str(shim)],
                 shell=False,
                 close_fds=use_close_fds,
+                env=env,
             )
         return {"ok": True, "message": "Opened OpenCode CLI terminal via Zen Lane."}
 
@@ -2503,6 +2631,7 @@ class AvatarControlApi:
                 creationflags=CREATE_NO_WINDOW,
                 timeout=3.0,
                 check=True,
+                env=clean_child_env(),
             )
         except Exception as exc:
             return {"ok": False, "message": f"Clipboard write failed: {exc}"}

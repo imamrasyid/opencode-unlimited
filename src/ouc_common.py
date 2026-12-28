@@ -12,9 +12,11 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterator
 
@@ -162,6 +164,71 @@ def ensure_dirs() -> None:
         d.mkdir(parents=True, exist_ok=True)
 
 
+def _is_pyinstaller_mei_path(entry: str, meipass: str = "") -> bool:
+    if not entry:
+        return False
+    if meipass:
+        try:
+            base = os.path.normcase(os.path.abspath(meipass))
+            candidate = os.path.normcase(os.path.abspath(entry))
+            if candidate == base or candidate.startswith(base + os.sep):
+                return True
+        except OSError:
+            pass
+    try:
+        parts = Path(entry).parts
+    except (OSError, ValueError):
+        return False
+    temp = os.path.normcase(os.path.abspath(tempfile.gettempdir()))
+    for index, part in enumerate(parts):
+        if not re.fullmatch(r"_MEI[0-9A-Za-z]{4,}", part) or index == 0:
+            continue
+        prefix = os.path.normcase(os.path.abspath(str(Path(*parts[:index]))))
+        if prefix == temp:
+            return True
+    return False
+
+
+def clean_child_env(
+    extra: dict[str, str] | None = None,
+    *,
+    reset_pyinstaller: bool = False,
+) -> dict[str, str]:
+    """Build an environment for independent child processes.
+
+    PyInstaller onefile apps inject ``_PYI_*`` variables and add their
+    temporary ``_MEI*`` directory to PATH. Those values must not leak into
+    long-lived children (OpenCode Desktop/service, workers, terminals):
+    the children can load DLLs from ``_MEI`` and block onefile cleanup,
+    which makes the bootloader show its "Failed to remove temporary
+    directory" warning. Stale variables also confuse nested onefile apps.
+    """
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("_PYI_")
+        and key not in ("_MEIPASS2", "PYINSTALLER_RESET_ENVIRONMENT")
+    }
+    meipass = (
+        str(getattr(sys, "_MEIPASS", "") or "")
+        if getattr(sys, "frozen", False)
+        else ""
+    )
+    for key in ("PATH", "Path"):
+        if key not in env:
+            continue
+        env[key] = os.pathsep.join(
+            entry
+            for entry in env[key].split(os.pathsep)
+            if entry and not _is_pyinstaller_mei_path(entry, meipass)
+        )
+    if reset_pyinstaller:
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    if extra:
+        env.update(extra)
+    return env
+
+
 def run_hidden(
     args: list[str],
     timeout: float = 15.0,
@@ -175,6 +242,7 @@ def run_hidden(
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=clean_child_env(),
         **kwargs,
     )
 
@@ -341,7 +409,7 @@ def find_opencode_desktop() -> str | None:
 
 _WARP_STATUS_CACHE: dict[str, tuple[float, tuple[bool, str, str]]] = {}
 _WARP_STATUS_LOCK = threading.Lock()
-_WARP_MODE_CACHE: dict[str, tuple[float, str]] = {}
+_WARP_MODE_CACHE: dict[str, tuple[float, tuple[str, str]]] = {}
 
 _WARP_STATE_ARGS = {
     "connect",
@@ -384,8 +452,13 @@ def run_warp(
     return rc, out.strip()
 
 
-def warp_mode(warp_bin: str | None = None) -> str:
-    """Return the current WARP operation mode (warp or proxy)."""
+def warp_mode_info(warp_bin: str | None = None) -> tuple[str, str]:
+    """Return ``(operation_mode, source)`` reported by warp-cli.
+
+    ``source`` tells which layer owns the setting; the Cloudflare WARP app
+    reports ``consumer_overrides`` when its GUI pins the mode. Older clients do
+    not report sources, so it stays empty there.
+    """
     exe = warp_bin or find_warp_cli() or ""
     now = time.monotonic()
     with _WARP_STATUS_LOCK:
@@ -394,15 +467,22 @@ def warp_mode(warp_bin: str | None = None) -> str:
             return cached[1]
 
     mode = ""
+    source = ""
     rc, out = run_warp(["-j", "settings", "list"], warp_bin=warp_bin, timeout=6.0)
     if rc == 0 and "{" in out:
         try:
             data = json.loads(out[out.find("{"): out.rfind("}") + 1])
-            op = data.get("settings", {}).get("operation_mode") or data.get("operation_mode")
+            settings = data.get("settings") or {}
+            op = settings.get("operation_mode") or data.get("operation_mode")
             if isinstance(op, str):
-                mode = op
+                mode = op.strip().lower()
             elif isinstance(op, dict):
-                mode = ",".join(op.keys())
+                mode = ",".join(op.keys()).strip().lower()
+            sources = data.get("sources") or {}
+            if isinstance(sources, dict):
+                raw_source = sources.get("operation_mode", "")
+                if isinstance(raw_source, str):
+                    source = raw_source.strip().lower()
         except Exception:
             pass
     if not mode:
@@ -414,9 +494,15 @@ def warp_mode(warp_bin: str | None = None) -> str:
                     if value in ("warp", "proxy", "dns_only", "tunnel_only"):
                         mode = value
                         break
+    result = (mode, source)
     with _WARP_STATUS_LOCK:
-        _WARP_MODE_CACHE[exe] = (time.monotonic(), mode)
-    return mode
+        _WARP_MODE_CACHE[exe] = (time.monotonic(), result)
+    return result
+
+
+def warp_mode(warp_bin: str | None = None) -> str:
+    """Return the current WARP operation mode (warp or proxy)."""
+    return warp_mode_info(warp_bin=warp_bin)[0]
 
 
 def get_warp_protocol(warp_bin: str | None = None) -> str:
@@ -932,37 +1018,50 @@ def append_log(path: Path, message: str, max_bytes: int = 1_048_576) -> None:
         pass
 
 
-def fetch_opencode_aaaa_pool() -> list[str]:
-    """Gather live IPv6 addresses for opencode.ai via DoH, system DNS, and fallback."""
-    pool: set[str] = set()
+def _doh_aaaa(doh_url: str) -> set[str]:
+    found: set[str] = set()
+    try:
+        req = urllib.request.Request(doh_url, headers={"Accept": "application/dns-json"})
+        with urllib.request.urlopen(req, timeout=3.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        for ans in data.get("Answer", []):
+            if ans.get("type") == 28:
+                ip = str(ipaddress.IPv6Address(str(ans.get("data", "")).strip()))
+                found.add(ip)
+    except Exception:
+        pass
+    return found
 
-    for doh_url in (
+
+def fetch_opencode_aaaa_pool(include_seed: bool = False) -> list[str]:
+    """Gather live opencode.ai IPv6 addresses via DoH and system DNS.
+
+    The fixed seed list is not trusted pool content; callers that only need
+    bootstrap candidates must opt in with ``include_seed=True``.
+    """
+    pool: set[str] = set()
+    doh_urls = (
         "https://1.1.1.1/dns-query?name=opencode.ai&type=AAAA",
         "https://1.0.0.1/dns-query?name=opencode.ai&type=AAAA",
         "https://dns.google/resolve?name=opencode.ai&type=AAAA",
-    ):
-        try:
-            req = urllib.request.Request(doh_url, headers={"Accept": "application/dns-json"})
-            with urllib.request.urlopen(req, timeout=3.5) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            for ans in data.get("Answer", []):
-                if ans.get("type") == 28:
-                    ip = str(ans.get("data", "")).strip()
-                    ipaddress.IPv6Address(ip)
-                    pool.add(ip)
-        except Exception:
-            pass
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=len(doh_urls)) as executor:
+            for found in executor.map(_doh_aaaa, doh_urls):
+                pool.update(found)
+    except Exception:
+        pass
 
     for host in ("opencode.ai", "api.opencode.ai"):
         try:
             for info in socket.getaddrinfo(host, 443, socket.AF_INET6, socket.SOCK_STREAM):
-                ip = info[4][0].split("%", 1)[0]
-                ipaddress.IPv6Address(ip)
+                ip = str(ipaddress.IPv6Address(info[4][0].split("%", 1)[0]))
                 pool.add(ip)
         except Exception:
             pass
 
-    pool.update(_FALLBACK_OPENCODE_AAAA)
+    if include_seed:
+        pool.update(_FALLBACK_OPENCODE_AAAA)
     return sorted(pool)
 
 
@@ -976,14 +1075,27 @@ def _current_warp_scope() -> str:
         return default_scope
 
 
-def ensure_warp_mode(warp_bin: str, scope: str) -> None:
-    """Put warp-cli into the operation mode required by the selected scope."""
+def ensure_warp_mode(warp_bin: str, scope: str) -> bool:
+    """Put warp-cli into the operation mode required by the selected scope.
+
+    Returns False when the requested mode did not take effect. A mode owned by
+    the Cloudflare WARP client (``consumer_overrides``) is left untouched: the
+    CLI write returns success, but it tears the tunnel down and the client
+    immediately flips the mode back, which turns every keeper tick into a
+    reconnect.
+    """
     desired = "proxy" if scope == "isolated" else "warp"
-    if warp_mode(warp_bin=warp_bin) == desired:
-        return
+    current, source = warp_mode_info(warp_bin=warp_bin)
+    if current == desired:
+        return True
+    if source == "consumer_overrides":
+        return False
     if desired == "proxy":
         run_warp(["proxy", "port", "40000"], warp_bin=warp_bin, timeout=10.0)
-    run_warp(["mode", desired], warp_bin=warp_bin, timeout=10.0)
+    rc, _ = run_warp(["mode", desired], warp_bin=warp_bin, timeout=10.0)
+    if rc != 0:
+        return False
+    return warp_mode(warp_bin=warp_bin) == desired
 
 
 def warp_registration_healthy(warp_bin: str) -> bool:
