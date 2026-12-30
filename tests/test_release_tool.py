@@ -223,6 +223,33 @@ class BundleAndManifestTests(ReleaseToolTestBase):
         self.assertIn("built executable not found", err)
         self.assertIsNone(release_tool._git_commit(self.tmp))
 
+    def test_rejects_non_utc_timestamps(self) -> None:
+        out = self.tmp / "bad-built.zip"
+        base = [
+            "bundle", "--version", "6.1.0", "--channel", "stable",
+            "--exe", str(self.exe), "--src-dir", str(self.src), "--out", str(out),
+        ]
+        rc, _out, err = run_main(base + ["--built-at", "12/30/2026 03:44:33"])
+        self.assertEqual(rc, 1)
+        self.assertIn("--built-at must be an ISO-8601 UTC timestamp", err)
+        self.assertFalse(out.exists())
+
+        rc, _out, err = run_main(base + ["--built-at", "2026-13-40T03:04:05Z"])
+        self.assertEqual(rc, 1)
+        self.assertIn("--built-at is not a valid timestamp", err)
+        self.assertFalse(out.exists())
+
+        bundle = self.make_bundle()
+        manifest_out = self.tmp / "bad-manifest.json"
+        rc, _out, err = run_main([
+            "manifest", "--bundle", str(bundle), "--version", "6.0.1",
+            "--channel", "stable", "--key-id", TEST_KEY_ID,
+            "--published-at", "12/30/2026 03:44:33", "--out", str(manifest_out),
+        ])
+        self.assertEqual(rc, 1)
+        self.assertIn("--published-at must be an ISO-8601 UTC timestamp", err)
+        self.assertFalse(manifest_out.exists())
+
     def test_manifest_reports_bundle_files_and_default_urls(self) -> None:
         bundle = self.make_bundle()
         manifest_path = self.make_manifest(bundle)
@@ -358,6 +385,13 @@ class BundleAndManifestTests(ReleaseToolTestBase):
             "scripts-build-mismatch": (
                 fx.bundle_entries("6.0.1"),
                 "scripts/build_info.json does not match",
+            ),
+            "bad-built-at": (
+                fx.bundle_entries(
+                    "6.0.1",
+                    build_info_override={"built_at": "12/30/2026 03:44:33"},
+                ),
+                "ISO-8601 UTC timestamp",
             ),
         }
         for name, (entries, needle) in cases.items():

@@ -351,10 +351,24 @@ function Build-OucExecutable {
             -Description $Description -Version $Version
 
         $buildInfoFile = Join-Path $specWork "build_info.json"
+        $buildCommit = Get-OucGitCommit -Root $Root
+        $builtAt = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss") + "Z"
         New-OucBuildInfoFile -Path $buildInfoFile -Root $Root -Version $Version `
-            -Channel $Channel -BuildKind $BuildKind -StateSchema $StateSchema
-        $buildInfo = Get-Content -LiteralPath $buildInfoFile -Raw -Encoding UTF8 |
-            ConvertFrom-Json
+            -Channel $Channel -BuildKind $BuildKind -StateSchema $StateSchema `
+            -Commit $buildCommit -BuiltAt $builtAt
+        # Rebuild the result from strings instead of Get-Content | ConvertFrom-Json:
+        # Windows PowerShell 5.1 turns the ISO built_at into a DateTime, and
+        # stringifying that later emits a locale-formatted timestamp.
+        $buildInfo = [pscustomobject]@{
+            version = $Version
+            channel = $Channel
+            state_schema = $StateSchema
+            build_kind = $BuildKind
+            built_at = $builtAt
+        }
+        if ($buildCommit) {
+            $buildInfo | Add-Member -NotePropertyName "git_commit" -NotePropertyValue $buildCommit
+        }
 
         $argsList = @(
             "--noconfirm",

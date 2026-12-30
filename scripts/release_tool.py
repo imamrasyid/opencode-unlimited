@@ -42,6 +42,7 @@ DEFAULT_GITHUB_DOWNLOAD_BASE = (
     "https://github.com/imamrasyid/opencode-unlimited/releases/download/v{version}"
 )
 _KEY_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_UTC_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 
 
@@ -111,6 +112,18 @@ def _validate_channel_version(version_text: str, channel: str) -> str:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _validate_utc_timestamp(value: object, label: str) -> str:
+    if not isinstance(value, str) or not _UTC_TIMESTAMP_RE.fullmatch(value):
+        raise ReleaseError(
+            f"{label} must be an ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ): {value!r}"
+        )
+    try:
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError as exc:
+        raise ReleaseError(f"{label} is not a valid timestamp: {value!r}") from exc
+    return value
 
 
 def _worker_script_files(src_dir: Path = SRC_DIR) -> list[str]:
@@ -226,12 +239,15 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     state_schema = int(args.state_schema)
     if state_schema < 1:
         raise ReleaseError("state schema must be at least 1")
+    built_at = args.built_at
+    if built_at is not None:
+        built_at = _validate_utc_timestamp(built_at, "--built-at")
     build_info = _build_info_payload(
         version_text,
         channel,
         state_schema,
         commit=args.commit or _git_commit(ROOT),
-        built_at=args.built_at,
+        built_at=built_at,
     )
     version_bytes = f"{version_text}\n".encode("utf-8")
     build_bytes = (json.dumps(build_info, indent=2) + "\n").encode("utf-8")
@@ -369,6 +385,8 @@ def _verify_bundle_identity(
         raise ReleaseError("bundle build_info.json state_schema does not match the manifest")
     if build.build_kind != "release":
         raise ReleaseError("bundle build_info.json is not a release build")
+    if build.built_at is not None:
+        _validate_utc_timestamp(build.built_at, "bundle build_info.json built_at")
 
 
 def cmd_manifest(args: argparse.Namespace) -> int:
@@ -399,7 +417,9 @@ def cmd_manifest(args: argparse.Namespace) -> int:
     key_id = args.key_id or update_trust.CURRENT_SIGNING_KEY_ID
     if not _KEY_ID_RE.fullmatch(key_id):
         raise ReleaseError("key id contains invalid characters")
-    published_at = args.published_at or _now_iso()
+    published_at = _validate_utc_timestamp(
+        args.published_at or _now_iso(), "--published-at"
+    )
     payload = {
         "schema": updater.MANIFEST_SCHEMA,
         "version": version_text,

@@ -443,13 +443,15 @@ from `VERSION` into `dist\release\Switchback.exe` without overwriting the root
 baseline, runs tests (unless `-SkipTests`), verifies `--version` and generated
 build metadata, prompts for release notes, and runs `release_tool.py` through
 `bundle -> manifest -> sign -> verify -> checksums`. It prints every artifact
-with its SHA-256 and asks a default-No question before `gh release create
-v<version>`; the wizard never commits or pushes git history. After publishing
-it downloads `/releases/latest/download/stable.json` and its `.sig`, confirms
-the served manifest matches the local signed bytes, and re-verifies the
-signature. If an upload fails, re-run with `-PublishOnly` to retry without
-rebuilding. The wizard currently publishes `stable` (`X.Y.Z`) releases
-only; beta feed publishing is not wired yet.
+with its SHA-256 and asks a default-No question before creating the GitHub
+draft release `v<version>`. Each asset is uploaded individually with retries,
+then the draft is published; the wizard never commits or pushes git history.
+If a network error interrupts an upload, the draft is kept and re-running with
+`-PublishOnly` resumes the upload and publication without rebuilding. After
+publishing it downloads `/releases/latest/download/stable.json` and its
+`.sig`, confirms the served manifest matches the local signed bytes, and
+re-verifies the signature. The wizard currently publishes `stable` (`X.Y.Z`)
+releases only; beta feed publishing is not wired yet.
 
 Tests (Windows; they drive scheduled tasks, the registry and the WARP client):
 

@@ -514,13 +514,16 @@ the release executable into `dist\release\Switchback.exe` through the shared
 `scripts/build_common.ps1` engine (leaving the root baseline `Switchback.exe`
 untouched), checks `--version` and generated metadata, prompts for release
 notes, runs `bundle -> manifest -> sign -> verify -> checksums`, prints every
-artifact with its SHA-256, and asks a default-No confirmation before
-`gh release create v<version>`. It never commits or pushes git history. On
-success it downloads `/releases/latest/download/stable.json` and its `.sig`,
-checks the served bytes match the local signed manifest, and re-verifies the
-signature; if upload fails, `-PublishOnly` retries from the verified
+artifact with its SHA-256, and asks a default-No confirmation before creating
+the GitHub draft release `v<version>`. It never commits or pushes git history.
+Assets upload one at a time with retries; only after every asset succeeds is
+the draft published (`gh release edit --draft=false --latest`). If upload
+fails, the draft is retained and `-PublishOnly` resumes from the verified
 `dist\release` artifacts without rebuilding (the recorded build commit must
-still match `HEAD`). The wizard currently publishes stable `X.Y.Z` only.
+still match `HEAD`). On success it downloads
+`/releases/latest/download/stable.json` and its `.sig`, checks the served bytes
+match the local signed manifest, and re-verifies the signature. The wizard
+currently publishes stable `X.Y.Z` only.
 
 The underlying offline steps remain available directly:
 

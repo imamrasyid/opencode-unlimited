@@ -57,9 +57,11 @@ updater for Windows.
   preflight clean tree/tag/OpenSSL/key/`gh auth`, release build to
   `dist\release\Switchback.exe` (root baseline untouched), `--version` and
   metadata verification, notes prompt, bundle/manifest/sign/verify/checksums,
-  artifact/SHA-256 table, default-No GitHub publish confirmation, published
-  manifest byte/signature verification, and `-PublishOnly` retry without
-  rebuilding; it never commits or pushes. `_attach_parent_console` now preserves redirected stdout/stderr so the
+  artifact/SHA-256 table, default-No GitHub publish confirmation, draft
+  creation with per-asset upload retries, draft publication, published manifest
+  byte/signature verification, and `-PublishOnly` resume without rebuilding;
+  it never commits or pushes. Release metadata keeps `built_at` as ISO-8601 UTC
+  instead of a locale-formatted timestamp. `_attach_parent_console` now preserves redirected stdout/stderr so the
   wizard can capture `Switchback.exe --version`.
 - **Fixed `_MEI` shutdown cleanup warning.** `clear_pyinstaller_dll_directory()`
   clears the onefile bootloader's inherited DLL search directory at the start

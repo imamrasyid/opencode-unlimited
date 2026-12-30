@@ -75,6 +75,61 @@ function Invoke-ToolCapture {
     }
 }
 
+function Get-GitHubReleaseInfo {
+    param(
+        [Parameter(Mandatory)][string]$Repo,
+        [Parameter(Mandatory)][string]$Tag
+    )
+
+    $result = Invoke-ToolCapture "gh" @(
+        "release", "view", $Tag,
+        "--repo", $Repo,
+        "--json", "isDraft,targetCommitish"
+    )
+    if ($result.ExitCode -ne 0) {
+        if ($result.Output -match '(?i)not found') {
+            return $null
+        }
+        throw "Cannot query GitHub release ${Tag}: $($result.Output)"
+    }
+    if (-not $result.StdOut) {
+        throw "GitHub CLI returned no data for release ${Tag}."
+    }
+    try {
+        return $result.StdOut | ConvertFrom-Json
+    } catch {
+        throw "Cannot parse gh release view output for ${Tag}: $($_.Exception.Message)"
+    }
+}
+
+function Invoke-GitHubUploadWithRetry {
+    param(
+        [Parameter(Mandatory)][string]$Repo,
+        [Parameter(Mandatory)][string]$Tag,
+        [Parameter(Mandatory)][string]$AssetPath,
+        [int]$Attempts = 5
+    )
+
+    $name = Split-Path -Leaf $AssetPath
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        try {
+            Write-Host "  Uploading $name ($attempt/$Attempts)..." -ForegroundColor DarkGray
+            Invoke-Tool "gh" @(
+                "release", "upload", $Tag, $AssetPath,
+                "--repo", $Repo, "--clobber"
+            ) "gh release upload $Tag"
+            return
+        } catch {
+            if ($attempt -ge $Attempts) {
+                throw "Uploading $name failed after $Attempts attempts: $($_.Exception.Message) Draft release $Tag was kept; check the connection and run scripts\release.ps1 -PublishOnly to resume."
+            }
+            $delay = [Math]::Min(30, 5 * $attempt)
+            Write-Warning "Upload of $name failed: $($_.Exception.Message). Retrying in $delay seconds..."
+            Start-Sleep -Seconds $delay
+        }
+    }
+}
+
 function Get-FileSha256 {
     param([Parameter(Mandatory)][string]$Path)
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -280,26 +335,54 @@ function Publish-GitHubRelease {
     )
 
     $tag = "v$Version"
-    $view = Invoke-ToolCapture "gh" @("release", "view", $tag, "--repo", $Repo)
-    $exists = ($view.ExitCode -eq 0)
-    if ($exists) {
+    $existing = Get-GitHubReleaseInfo -Repo $Repo -Tag $tag
+    $isDraft = $false
+    if ($null -eq $existing) {
+        Write-Host "Creating draft release $tag..." -ForegroundColor Cyan
+        $createArgs = @(
+            "release", "create", $tag,
+            "--repo", $Repo,
+            "--title", "Switchback v$Version",
+            "--notes-file", $NotesPath,
+            "--target", $Commit,
+            "--draft"
+        )
+        Invoke-Tool "gh" $createArgs "gh release create $tag"
+        $isDraft = $true
+    } else {
+        $isDraft = [bool]$existing.isDraft
         if (-not $AllowExisting) {
+            if ($isDraft) {
+                throw "A draft GitHub release $tag already exists. Delete it first with 'gh release delete $tag --repo $Repo --yes', or resume with -PublishOnly if its artifacts match HEAD."
+            }
             throw "GitHub release $tag already exists. Use -PublishOnly to retry uploading artifacts without rebuilding."
         }
-        Write-Host "GitHub release $tag exists; updating assets..." -ForegroundColor Yellow
-        $uploadArgs = @("release", "upload", $tag, "--repo", $Repo, "--clobber") + $Assets
-        Invoke-Tool "gh" $uploadArgs "gh release upload $tag"
-        return
+        if ($isDraft) {
+            $draftTarget = [string]$existing.targetCommitish
+            if ($draftTarget -and $draftTarget -ne $Commit) {
+                throw "GitHub draft release $tag targets commit $draftTarget, but HEAD is $Commit. Delete the stale draft and rebuild before publishing."
+            }
+            Write-Host "Resuming draft release $tag..." -ForegroundColor Yellow
+        } else {
+            Write-Host "GitHub release $tag exists; updating assets..." -ForegroundColor Yellow
+        }
     }
-    $createArgs = @(
-        "release", "create", $tag,
-        "--repo", $Repo,
-        "--title", "Switchback v$Version",
-        "--notes-file", $NotesPath,
-        "--target", $Commit,
-        "--latest"
-    ) + $Assets
-    Invoke-Tool "gh" $createArgs "gh release create $tag"
+
+    foreach ($asset in $Assets) {
+        Invoke-GitHubUploadWithRetry -Repo $Repo -Tag $tag -AssetPath $asset
+    }
+
+    if ($isDraft) {
+        Write-Host "Publishing release $tag..." -ForegroundColor Cyan
+        Invoke-Tool "gh" @(
+            "release", "edit", $tag,
+            "--repo", $Repo,
+            "--title", "Switchback v$Version",
+            "--notes-file", $NotesPath,
+            "--draft=false",
+            "--latest"
+        ) "gh release edit $tag"
+    }
 }
 
 function Wait-ReleaseManifest {
@@ -519,12 +602,20 @@ function Invoke-ReleaseWizard {
     }
 
     if (-not $PublishOnly) {
-        $view = Invoke-ToolCapture "gh" @("release", "view", $tag, "--repo", $Repo)
-        if ($view.ExitCode -eq 0) {
+        $existingRelease = Get-GitHubReleaseInfo -Repo $Repo -Tag $tag
+        if ($null -ne $existingRelease) {
+            if ([bool]$existingRelease.isDraft) {
+                throw "A draft GitHub release $tag already exists (likely left by a failed upload). Delete it with 'gh release delete $tag --repo $Repo --yes' and rerun, or resume with -PublishOnly if its artifacts match HEAD."
+            }
             throw "GitHub release $tag already exists. Use -PublishOnly to retry uploading existing artifacts without rebuilding."
         }
-        if ($view.Output -and ($view.Output -notmatch '(?i)not found')) {
-            Write-Warning "Could not confirm whether GitHub release $tag exists: $($view.Output)"
+    } else {
+        $existingRelease = Get-GitHubReleaseInfo -Repo $Repo -Tag $tag
+        if ($null -ne $existingRelease -and [bool]$existingRelease.isDraft) {
+            $draftTarget = [string]$existingRelease.targetCommitish
+            if ($draftTarget -and $draftTarget -ne $commitFull) {
+                throw "GitHub draft release $tag targets commit $draftTarget, but HEAD is $commitFull. Delete the stale draft and rebuild before publishing."
+            }
         }
     }
 
@@ -579,6 +670,9 @@ function Invoke-ReleaseWizard {
         }
         if ([string]$diskInfo.git_commit -ne $commitShort) {
             throw "Existing artifacts were built from commit '$($diskInfo.git_commit)', not HEAD '$commitShort'. Rebuild before publishing."
+        }
+        if ([string]$diskInfo.built_at -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') {
+            throw "Existing dist\release\build_info.json has invalid built_at '$($diskInfo.built_at)'. Rebuild before publishing."
         }
         $summary = Get-ExeVersionSummary -ExePath $exePath
         if ($summary -ne $expectedVersionLine) {
@@ -660,8 +754,8 @@ function Invoke-ReleaseWizard {
         if ([int]$info.state_schema -ne $stateSchema) {
             throw "Generated build_info.json state_schema '$($info.state_schema)' != '$stateSchema'."
         }
-        if (-not ([string]$info.built_at).Trim()) {
-            throw "Generated build_info.json is missing built_at."
+        if ([string]$info.built_at -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') {
+            throw "Generated build_info.json built_at '$($info.built_at)' is not an ISO-8601 UTC timestamp."
         }
         if (-not ([string]$info.git_commit).Trim()) {
             throw "Generated build_info.json is missing git_commit."

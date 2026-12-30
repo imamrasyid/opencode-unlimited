@@ -941,8 +941,15 @@ class Stage3AssetTests(unittest.TestCase):
             # All-digit git short SHAs get a non-numeric prefix so the dev
             # prerelease identifier stays valid SemVer.
             '$commit = "g$commit"',
+            # Build-OucExecutable must keep built_at as an ISO-8601 UTC string
+            # (PowerShell 5.1 ConvertFrom-Json would turn it into DateTime).
+            '$builtAt = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss") + "Z"',
+            "$buildInfo = [pscustomobject]@{",
         ):
             self.assertIn(needle, common)
+        self.assertNotIn(
+            "$buildInfo = Get-Content -LiteralPath $buildInfoFile", common
+        )
 
         for name in ("build_exe.ps1", "build_multi_exe.ps1"):
             text = (ROOT / name).read_text(encoding="utf-8")
@@ -988,11 +995,18 @@ class Stage3AssetTests(unittest.TestCase):
             '"auth", "status"',
             "[y/N]",
             '"release", "create"',
+            '"release", "edit"',
+            '"--draft"',
+            "Get-GitHubReleaseInfo",
+            "Invoke-GitHubUploadWithRetry",
+            "isDraft",
+            "targetCommitish",
             "releases/latest/download/stable.json",
             "-OutFile",
             "-PublishOnly",
             "gh release upload",
             "--use-embedded-key",
+            "ISO-8601 UTC timestamp",
         ):
             self.assertIn(needle, text)
         # The wizard must never overwrite the root baseline or change git history.
