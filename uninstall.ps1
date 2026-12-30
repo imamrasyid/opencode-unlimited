@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Switchback v5.0 - clean Windows uninstaller.
+    Switchback - clean Windows uninstaller.
 #>
 [CmdletBinding()]
 param()
@@ -257,7 +257,30 @@ if ($WarpBin) {
     }
 }
 
-# 6. Delete local app data directory and verify it is gone
+# 6. Remove shortcuts, staged updates, then delete local app data directory
+$ShortcutPaths = @(
+    (Join-Path ([Environment]::GetFolderPath("Desktop")) "Switchback.lnk"),
+    (Join-Path ([Environment]::GetFolderPath("Programs")) "Switchback.lnk")
+)
+foreach ($lnk in $ShortcutPaths) {
+    if (Test-Path -LiteralPath $lnk) {
+        Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $lnk) {
+            Fail "could not remove shortcut $lnk"
+        } else {
+            Ok "removed shortcut $lnk"
+        }
+    }
+}
+$UpdatesDir = Join-Path $Dest "updates"
+if (Test-Path -LiteralPath $UpdatesDir) {
+    Remove-Item -LiteralPath $UpdatesDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $UpdatesDir) {
+        Warn "could not fully remove $UpdatesDir"
+    } else {
+        Ok "removed staged updates"
+    }
+}
 if (Test-Path -LiteralPath $Dest) {
     Remove-Item -LiteralPath $Dest -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $Dest) {

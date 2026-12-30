@@ -37,6 +37,8 @@ if str(_BUNDLE) not in sys.path:
 
 import edge_pool
 import psutil
+import updater
+import versioning
 import webview
 
 from ouc_common import (
@@ -60,6 +62,7 @@ from ouc_common import (
     assign_process_to_job,
     atomic_write_text,
     clean_child_env,
+    clear_pyinstaller_dll_directory,
     create_kill_on_close_job,
     ensure_dirs,
     file_lock,
@@ -93,7 +96,7 @@ from ouc_common import (
 )
 from ouc_firewall import install_killswitch, is_killswitch_installed, remove_killswitch
 
-WINDOW_TITLE = "Switchback v5.0 - Made by Avatar"
+WINDOW_TITLE = f"Switchback v{versioning.APP_VERSION} - Made by Avatar"
 DETACHED_PROCESS = 0x00000008
 _WORKER_FILES = (
     "ouc_common.py",
@@ -113,6 +116,9 @@ _WORKER_FILES = (
     "account_pool.py",
     "desktop_brand.py",
     "ouc_watchdog.py",
+    "versioning.py",
+    "update_trust.py",
+    "updater.py",
 )
 _SERVICE_ENV_KEYS = (
     "HTTPS_PROXY",
@@ -433,7 +439,7 @@ def _probe_http(url: str, proxy: str | None, timeout: float = PROBE_TIMEOUT) -> 
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "switchback-probe/5.0",
+            "User-Agent": f"switchback-probe/{versioning.APP_VERSION}",
             "Cache-Control": "no-cache",
             "Accept": "*/*",
         },
@@ -597,6 +603,243 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
         raise
 
 
+def _deploy_installed_identity(build: versioning.BuildInfo) -> None:
+    """Record which version the deployed scripts belong to.
+
+    Only write when SCRIPTS_DIR actually lives under this install's DEST_DIR.
+    Tests and unusual custom layouts redirect those constants independently,
+    and must never be able to stamp the real user's data root.
+    """
+    try:
+        scripts_root = Path(SCRIPTS_DIR).resolve()
+        dest_root = Path(DEST_DIR).resolve()
+        scripts_root.relative_to(dest_root)
+    except (OSError, ValueError):
+        return
+    installed_path = dest_root / versioning.INSTALLED_INFO_FILE
+    existing = None
+    try:
+        existing = versioning.read_installed_info(installed_path)
+    except versioning.VersionError:
+        existing = None
+    channel = existing.channel if existing is not None else build.channel
+    executable = ""
+    executable_sha256 = ""
+    if getattr(sys, "frozen", False):
+        executable = str(Path(sys.executable))
+        try:
+            executable_sha256 = versioning.file_sha256(executable)
+        except OSError:
+            executable_sha256 = ""
+    elif existing is not None:
+        executable = existing.executable
+        executable_sha256 = existing.executable_sha256
+    installed_at = None
+    if existing is not None and existing.version == build.version:
+        installed_at = existing.installed_at
+    try:
+        versioning.record_installed_info(
+            version=build.version,
+            channel=channel,
+            state_schema=build.state_schema,
+            executable=executable,
+            executable_sha256=executable_sha256,
+            source="deploy",
+            installed_at=installed_at,
+            path=installed_path,
+        )
+    except (OSError, versioning.VersionError):
+        # Deployment of scripts/shims already succeeded; doctor will flag a
+        # missing or stale installed.json instead of breaking the whole action.
+        pass
+
+
+def _installed_version_payload() -> dict | None:
+    path = Path(DEST_DIR) / versioning.INSTALLED_INFO_FILE
+    try:
+        info = versioning.read_installed_info(path)
+    except versioning.VersionError as exc:
+        return {"error": str(exc)}
+    return info.to_dict() if info is not None else None
+
+
+def _version_state() -> dict:
+    build = versioning.current_build_info()
+    installed = _installed_version_payload()
+    installed_version = installed.get("version") if isinstance(installed, dict) else None
+    return {
+        "current": versioning.APP_VERSION,
+        "channel": versioning.APP_CHANNEL,
+        "state_schema": versioning.APP_STATE_SCHEMA,
+        "build": build.to_dict(),
+        "installed": installed,
+        "installed_version": installed_version or "",
+    }
+
+
+def _resolve_update_paths() -> updater.UpdatePaths:
+    """Explicitly scope updater paths to the module roots at call time.
+
+    Resolving here instead of at import keeps updater reads/writes inside
+    patched test roots (DEST_DIR / LANE_DIR) and never the real user profile.
+    """
+    return updater.UpdatePaths(dest_dir=Path(DEST_DIR), lane_dir=Path(LANE_DIR))
+
+
+def _default_update_snapshot(current_version: str | None = None) -> dict:
+    channel = getattr(versioning, "APP_CHANNEL", "stable")
+    if channel not in versioning.CHANNELS:
+        channel = versioning.DEFAULT_CHANNEL
+    return {
+        "current_version": current_version or versioning.APP_VERSION,
+        "channel": channel,
+        "installed_channel": getattr(versioning, "APP_CHANNEL", "stable"),
+        "status": "idle",
+        "available_version": "",
+        "available": {},
+        "update_available": False,
+        "target_version": "",
+        "previous_version": "",
+        "staged": False,
+        "can_install": False,
+        "bundle_size": 0,
+        "downloaded_bytes": 0,
+        "message": "",
+        "last_error": "",
+        "last_check_error": "",
+        "last_checked_at": 0,
+        "updated_at": 0,
+        "history": [],
+    }
+
+
+def _switchback_shortcut_paths() -> list[Path]:
+    home = Path(os.environ.get("USERPROFILE") or str(Path.home()))
+    appdata = Path(
+        os.environ.get("APPDATA") or str(home / "AppData" / "Roaming")
+    )
+    return [
+        home / "Desktop" / "Switchback.lnk",
+        appdata
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs"
+        / "Switchback.lnk",
+    ]
+
+
+def _create_switchback_shortcut(link_path: Path, target: Path) -> bool:
+    """Create or refresh one Windows .lnk pointing at the canonical exe."""
+    if sys.platform != "win32" or not target.is_file():
+        return False
+    try:
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    quote = AvatarControlApi._ps_quote
+    ps = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"$sc = $ws.CreateShortcut({quote(str(link_path))}); "
+        f"$sc.TargetPath = {quote(str(target))}; "
+        f"$sc.WorkingDirectory = {quote(str(target.parent))}; "
+        "$sc.Description = 'Switchback control center'; "
+        "$sc.Save()"
+    )
+    try:
+        res = run_hidden(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+            timeout=15.0,
+        )
+    except Exception:
+        return False
+    return getattr(res, "returncode", 1) == 0 and link_path.is_file()
+
+
+def _remove_switchback_shortcuts() -> list[str]:
+    failures: list[str] = []
+    for link in _switchback_shortcut_paths():
+        try:
+            if link.exists() or link.is_symlink():
+                link.unlink()
+        except OSError as exc:
+            failures.append(f"could not remove shortcut {link}: {exc}")
+    return failures
+
+
+def _ensure_canonical_exe() -> dict:
+    """Copy the running frozen exe to DEST_DIR\\Switchback.exe when needed."""
+    if not getattr(sys, "frozen", False):
+        return {"ok": True, "migrated": False, "skipped": True, "message": ""}
+    source = Path(sys.executable)
+    target = Path(DEST_DIR) / "Switchback.exe"
+    try:
+        same = os.path.normcase(os.path.abspath(str(source))) == os.path.normcase(
+            os.path.abspath(str(target))
+        )
+    except OSError:
+        same = False
+    if same and target.is_file():
+        return {"ok": True, "migrated": False, "skipped": False, "message": ""}
+    if not source.is_file():
+        return {
+            "ok": False,
+            "migrated": False,
+            "skipped": False,
+            "message": f"running executable is missing: {source}",
+        }
+    try:
+        unchanged = target.is_file() and (
+            versioning.file_sha256(source) == versioning.file_sha256(target)
+        )
+    except OSError:
+        unchanged = False
+    if unchanged:
+        return {"ok": True, "migrated": False, "skipped": False, "message": ""}
+    try:
+        _atomic_copy_file(source, target)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "migrated": False,
+            "skipped": False,
+            "message": str(exc),
+        }
+    return {
+        "ok": True,
+        "migrated": True,
+        "skipped": False,
+        "message": f"Copied Switchback.exe to {target}",
+    }
+
+
+def _ensure_frozen_install_integration() -> list[str]:
+    """Relocate a portable exe and create shortcuts for frozen installs.
+
+    Non-frozen dev runs and unit tests are a deliberate no-op so patched test
+    constants can never touch a real user's Desktop or %LOCALAPPDATA% root.
+    """
+    if not getattr(sys, "frozen", False):
+        return []
+    failures: list[str] = []
+    relocation = _ensure_canonical_exe()
+    if not relocation.get("ok"):
+        failures.append(
+            f"canonical exe: {relocation.get('message') or 'copy failed'}"
+        )
+        return failures
+    try:
+        _deploy_installed_identity(versioning.current_build_info())
+    except Exception:
+        pass
+    target = Path(DEST_DIR) / "Switchback.exe"
+    if target.is_file():
+        for link in _switchback_shortcut_paths():
+            if not _create_switchback_shortcut(link, target):
+                failures.append(f"shortcut: could not create {link}")
+    return failures
+
+
 def _deploy_scripts_and_shims() -> dict[str, str]:
     ensure_dirs()
     src_dir = _BUNDLE
@@ -608,6 +851,45 @@ def _deploy_scripts_and_shims() -> dict[str, str]:
         src = src_dir / fname
         if src.is_file():
             _atomic_copy_file(src, SCRIPTS_DIR / fname)
+
+    # The worker scripts identify themselves from VERSION/build_info.json in
+    # their own directory, so deploy those next to the code as one bundle.
+    resource_dirs = (
+        _BUNDLE,
+        _BUNDLE / "src",
+        _BUNDLE / "windows",
+        Path(__file__).resolve().parent,
+        Path(__file__).resolve().parent.parent,
+    )
+    # Only mirror bundle identity files into DEST_DIR when scripts actually
+    # live under DEST_DIR (never for unrelated test/data roots).
+    try:
+        Path(SCRIPTS_DIR).resolve().relative_to(Path(DEST_DIR).resolve())
+        scripts_under_dest = True
+    except (OSError, ValueError):
+        scripts_under_dest = False
+    for fname in (versioning.VERSION_FILE, versioning.BUILD_INFO_FILE):
+        src = versioning.find_resource_file(fname, extra_dirs=resource_dirs)
+        if src is None:
+            continue
+        script_dst = Path(SCRIPTS_DIR) / fname
+        targets = [script_dst]
+        if scripts_under_dest:
+            targets.append(Path(DEST_DIR) / fname)
+        for dst in targets:
+            try:
+                same = os.path.normcase(os.path.abspath(str(src))) == os.path.normcase(
+                    os.path.abspath(str(dst))
+                )
+            except OSError:
+                same = False
+            if not same:
+                _atomic_copy_file(src, dst)
+
+    try:
+        _deploy_installed_identity(versioning.current_build_info())
+    except Exception:
+        pass
 
     py_exe = shutil.which("python.exe")
     if py_exe and "WindowsApps" in py_exe:
@@ -632,6 +914,9 @@ def _deploy_scripts_and_shims() -> dict[str, str]:
             _write_cmd_wrapper(BIN_DIR / name, content)
     elif getattr(sys, "frozen", False):
         exe = sys.executable
+        canonical_exe = Path(DEST_DIR) / "Switchback.exe"
+        if canonical_exe.is_file():
+            exe = str(canonical_exe)
         reset = 'set "PYINSTALLER_RESET_ENVIRONMENT=1"\r\n'
         quoted_exe = _cmd_quote_path(exe)
         wrappers = {
@@ -837,6 +1122,22 @@ class AvatarControlApi:
         self._repair_actions: list[dict] = []
         self._repair_status = "Watching for connection problems"
         self._repair_enabled = self._load_repair_setting()
+        self._update_paths = _resolve_update_paths()
+        self._update_lock = threading.Lock()
+        self._update_job_lock = threading.Lock()
+        self._update_job_thread: threading.Thread | None = None
+        self._update_job_running = False
+        self._update_job_kind = ""
+        self._update_job_message = ""
+        self._update_job_ok: bool | None = None
+        self._update_job_result: dict | None = None
+        self._update_job_started_at = 0
+        self._update_job_finished_at = 0
+        self._update_check = None
+        self._startup_update_check: dict = {"state": "skipped"}
+        self._window = None
+        self._close_window = None
+        self._update_close_delay = 0.8
         self._refresh_egress_async(force=True)
         self._refresh_pool_async()
         self._refresh_probe_async(force=True)
@@ -1388,6 +1689,8 @@ class AvatarControlApi:
             "egress": self._get_egress_state(),
             "proxy": proxy,
             "auto_repair": self.get_auto_repair(),
+            "version": _version_state(),
+            "update": self._update_state_for_display(),
         }
 
         state["probe"] = probe
@@ -2924,6 +3227,407 @@ class AvatarControlApi:
                 return {"ok": False, "message": f"Could not clear blacklist: {exc}"}
         return {"ok": True, "message": "Cleared /64 blacklist."}
 
+    # ------------------------------------------------------------------ #
+    # Update orchestration (version 6.0+)
+    # ------------------------------------------------------------------ #
+
+    def _get_update_paths(self) -> updater.UpdatePaths:
+        paths = getattr(self, "_update_paths", None)
+        if isinstance(paths, updater.UpdatePaths):
+            return paths
+        return _resolve_update_paths()
+
+    def _ensure_update_locks(self) -> tuple[threading.Lock, threading.Lock]:
+        op_lock = getattr(self, "_update_lock", None)
+        if op_lock is None:
+            op_lock = threading.Lock()
+            self._update_lock = op_lock
+        job_lock = getattr(self, "_update_job_lock", None)
+        if job_lock is None:
+            job_lock = threading.Lock()
+            self._update_job_lock = job_lock
+        return op_lock, job_lock
+
+    def _update_job_active_unlocked(self) -> bool:
+        if getattr(self, "_update_job_running", False):
+            return True
+        thread = getattr(self, "_update_job_thread", None)
+        return bool(thread is not None and thread.is_alive())
+
+    def _update_job_active(self) -> bool:
+        lock = getattr(self, "_update_job_lock", None)
+        if lock is None:
+            return self._update_job_active_unlocked()
+        with lock:
+            return self._update_job_active_unlocked()
+
+    def _update_job_snapshot(self) -> dict:
+        lock = getattr(self, "_update_job_lock", None)
+        if lock is None:
+            return {
+                "running": bool(getattr(self, "_update_job_running", False)),
+                "kind": str(getattr(self, "_update_job_kind", "") or ""),
+                "message": str(getattr(self, "_update_job_message", "") or ""),
+                "ok": getattr(self, "_update_job_ok", None),
+                "started_at": int(getattr(self, "_update_job_started_at", 0) or 0),
+                "finished_at": int(getattr(self, "_update_job_finished_at", 0) or 0),
+                "result": None,
+            }
+        with lock:
+            result = getattr(self, "_update_job_result", None)
+            safe_result = None
+            if isinstance(result, dict):
+                safe_result = {
+                    key: value for key, value in result.items() if key != "token"
+                }
+            return {
+                "running": bool(getattr(self, "_update_job_running", False)),
+                "kind": str(getattr(self, "_update_job_kind", "") or ""),
+                "message": str(getattr(self, "_update_job_message", "") or ""),
+                "ok": getattr(self, "_update_job_ok", None),
+                "started_at": int(getattr(self, "_update_job_started_at", 0) or 0),
+                "finished_at": int(getattr(self, "_update_job_finished_at", 0) or 0),
+                "result": safe_result,
+            }
+
+    def _startup_update_snapshot(self) -> dict:
+        data = getattr(self, "_startup_update_check", None)
+        if isinstance(data, dict):
+            return dict(data)
+        return {"state": "skipped"}
+
+    def _update_state_for_display(self) -> dict:
+        """Read-only update snapshot for the polled get_state payload.
+
+        Instances constructed through ``object.__new__`` in tests have no
+        explicit update paths; they get in-memory defaults so polling never
+        opens lock files under a real %LOCALAPPDATA% root.
+        """
+        if not isinstance(getattr(self, "_update_paths", None), updater.UpdatePaths):
+            snapshot = _default_update_snapshot()
+            snapshot["job"] = self._update_job_snapshot()
+            snapshot["startup_check"] = self._startup_update_snapshot()
+            return snapshot
+        try:
+            snapshot = updater.public_update_state(self._update_paths)
+        except Exception as exc:
+            snapshot = _default_update_snapshot()
+            snapshot["last_error"] = f"Update status unavailable: {exc}"
+        snapshot["job"] = self._update_job_snapshot()
+        snapshot["startup_check"] = self._startup_update_snapshot()
+        return snapshot
+
+    def get_update_state(self) -> dict:
+        """Read-only update status for the dashboard and tests."""
+        try:
+            data = updater.public_update_state(self._get_update_paths())
+        except Exception as exc:
+            data = _default_update_snapshot()
+            data["last_error"] = f"Update status unavailable: {exc}"
+        data["job"] = self._update_job_snapshot()
+        data["startup_check"] = self._startup_update_snapshot()
+        return data
+
+    def set_update_channel(self, channel: str) -> dict:
+        try:
+            normalized = versioning.normalize_channel(channel)
+        except Exception:
+            return {
+                "ok": False,
+                "message": "Unknown release channel. Choose stable or beta.",
+            }
+        paths = self._get_update_paths()
+        _op_lock, job_lock = self._ensure_update_locks()
+        with job_lock:
+            if self._update_job_active_unlocked():
+                return {
+                    "ok": False,
+                    "message": (
+                        "Wait for the current update task to finish before "
+                        "changing the channel."
+                    ),
+                }
+            try:
+                current_settings = updater.read_settings(paths)
+            except Exception:
+                current_settings = {"channel": getattr(versioning, "APP_CHANNEL", "stable")}
+            if current_settings.get("channel") == normalized:
+                return {
+                    "ok": True,
+                    "channel": normalized,
+                    "message": f"Release channel is already set to {normalized}.",
+                }
+            try:
+                state = updater.read_update_state(paths)
+            except Exception:
+                state = {}
+            status = str(state.get("status") or "idle")
+            if status in updater.ACTIVE_STATUSES:
+                return {
+                    "ok": False,
+                    "message": (
+                        "An update is currently being installed. Changing the "
+                        "channel is disabled until it finishes."
+                    ),
+                }
+            try:
+                updater.write_settings(normalized, paths)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "message": f"Could not save update channel: {exc}",
+                }
+            self._update_check = None
+            needs_reset = bool(
+                status == updater.STAGED_STATUS
+                or state.get("available")
+                or state.get("available_version")
+                or state.get("staged_dir")
+                or state.get("target_version")
+                or state.get("manifest_raw")
+                or state.get("last_checked_at")
+                or state.get("last_check_error")
+            )
+            cleared = False
+            if needs_reset:
+                try:
+                    shutil.rmtree(paths.staging_root, ignore_errors=True)
+                    shutil.rmtree(paths.downloads_dir, ignore_errors=True)
+                except Exception:
+                    pass
+                try:
+                    updater.transition_state(
+                        paths,
+                        status="idle",
+                        message=(
+                            f"Release channel set to {normalized}. "
+                            "Check for updates."
+                        ),
+                        available=None,
+                        available_version="",
+                        target_version="",
+                        staged_dir="",
+                        manifest=None,
+                        manifest_raw="",
+                        manifest_sig="",
+                        bundle_sha256="",
+                        bundle_size=0,
+                        downloaded_bytes=0,
+                        apply_token="",
+                        health_token="",
+                        helper_pid=0,
+                        last_error="",
+                        last_check_error="",
+                        last_checked_at=0,
+                        channel=normalized,
+                    )
+                    cleared = True
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "channel": normalized,
+                        "message": (
+                            "Channel saved, but clearing the previous update "
+                            f"state failed: {exc}"
+                        ),
+                    }
+            message = f"Release channel set to {normalized}."
+            if cleared:
+                message += " Discarded the previous channel's update."
+            return {"ok": True, "channel": normalized, "message": message}
+
+    def _update_check_worker(self, paths: updater.UpdatePaths) -> dict:
+        channel = updater.read_settings(paths)["channel"]
+        check = updater.check_for_update(paths=paths, channel=channel)
+        _op_lock, job_lock = self._ensure_update_locks()
+        with job_lock:
+            self._update_check = check if check.available else None
+        version_text = (
+            check.manifest.version_text if check.manifest is not None else ""
+        )
+        if check.available:
+            return {
+                "ok": True,
+                "available": True,
+                "version": version_text,
+                "message": f"Update {version_text} is available.",
+            }
+        return {
+            "ok": True,
+            "available": False,
+            "version": version_text,
+            "message": check.reason or "Switchback is up to date.",
+        }
+
+    def _update_download_worker(self, paths: updater.UpdatePaths) -> dict:
+        channel = updater.read_settings(paths)["channel"]
+        _op_lock, job_lock = self._ensure_update_locks()
+        with job_lock:
+            check = getattr(self, "_update_check", None)
+            usable = (
+                isinstance(check, updater.UpdateCheck)
+                and bool(check.available)
+                and check.channel == channel
+                and check.manifest is not None
+            )
+        if not usable:
+            check = updater.check_for_update(paths=paths, channel=channel)
+            with job_lock:
+                self._update_check = check if check.available else None
+        if not check.available or check.manifest is None:
+            return {
+                "ok": False,
+                "available": False,
+                "message": check.reason or "No update is available.",
+            }
+        state = updater.stage_update(check, paths=paths, channel=channel)
+        version_text = check.manifest.version_text
+        status = str(state.get("status") or "") if isinstance(state, dict) else ""
+        if status != updater.STAGED_STATUS:
+            message = (
+                str(state.get("message") or "Update was not staged.")
+                if isinstance(state, dict)
+                else "Update was not staged."
+            )
+            return {"ok": False, "version": version_text, "message": message}
+        return {
+            "ok": True,
+            "version": version_text,
+            "message": f"Update {version_text} downloaded and verified.",
+        }
+
+    def _update_install_worker(self, paths: updater.UpdatePaths) -> dict:
+        result = updater.spawn_apply_helper(paths, relaunch=True)
+        if not isinstance(result, dict):
+            result = {"ok": False, "message": "Unexpected update helper result."}
+        if result.get("ok"):
+            return {
+                "ok": True,
+                "pid": int(result.get("pid") or 0),
+                "token": str(result.get("token") or ""),
+                "message": str(
+                    result.get("message")
+                    or "Update helper started. Switchback will close and restart."
+                ),
+            }
+        return {
+            "ok": False,
+            "message": str(
+                result.get("message") or "Could not start the update helper."
+            ),
+        }
+
+    def _schedule_dashboard_close(self) -> None:
+        callback = getattr(self, "_close_window", None)
+        if not callable(callback):
+            window = getattr(self, "_window", None)
+            callback = getattr(window, "destroy", None)
+        if not callable(callback):
+            return
+        try:
+            delay = float(getattr(self, "_update_close_delay", 0.8) or 0.0)
+        except (TypeError, ValueError):
+            delay = 0.8
+
+        def _close() -> None:
+            try:
+                callback()
+            except Exception:
+                pass
+
+        try:
+            timer = threading.Timer(max(0.0, delay), _close)
+            timer.daemon = True
+            timer.start()
+        except Exception:
+            _close()
+
+    def _start_update_job(
+        self,
+        kind: str,
+        worker,
+        start_message: str,
+        *,
+        close_on_success: bool = False,
+    ) -> dict:
+        paths = self._get_update_paths()
+        op_lock, job_lock = self._ensure_update_locks()
+        with job_lock:
+            thread = getattr(self, "_update_job_thread", None)
+            if getattr(self, "_update_job_running", False) or (
+                thread is not None and thread.is_alive()
+            ):
+                return {
+                    "ok": False,
+                    "message": "An update task is already running.",
+                }
+            self._update_job_running = True
+            self._update_job_kind = kind
+            self._update_job_message = start_message
+            self._update_job_ok = None
+            self._update_job_result = None
+            self._update_job_started_at = int(time.time())
+            self._update_job_finished_at = 0
+
+            def run() -> None:
+                result: dict = {
+                    "ok": False,
+                    "message": "Update task ended unexpectedly.",
+                }
+                try:
+                    with op_lock:
+                        outcome = worker(paths)
+                    if isinstance(outcome, dict):
+                        result = outcome
+                    else:
+                        result = {"ok": bool(outcome), "message": ""}
+                except Exception as exc:
+                    result = {"ok": False, "message": str(exc)}
+                with job_lock:
+                    self._update_job_result = result
+                    self._update_job_ok = bool(result.get("ok"))
+                    self._update_job_message = str(result.get("message") or "")
+                    self._update_job_running = False
+                    self._update_job_finished_at = int(time.time())
+                    if close_on_success and result.get("ok"):
+                        self._schedule_dashboard_close()
+
+            thread = threading.Thread(
+                target=run, daemon=True, name=f"switchback-update-{kind}"
+            )
+            self._update_job_thread = thread
+            thread.start()
+            started_at = int(self._update_job_started_at or 0)
+        return {
+            "ok": True,
+            "started": True,
+            "kind": kind,
+            "message": start_message,
+            "started_at": started_at,
+        }
+
+    def check_update(self) -> dict:
+        return self._start_update_job(
+            "check",
+            self._update_check_worker,
+            "Checking for updates...",
+        )
+
+    def download_update(self) -> dict:
+        return self._start_update_job(
+            "download",
+            self._update_download_worker,
+            "Downloading update...",
+        )
+
+    def install_update(self) -> dict:
+        return self._start_update_job(
+            "install",
+            self._update_install_worker,
+            "Starting update helper...",
+            close_on_success=True,
+        )
+
     def get_diagnostics(self) -> dict:
         """Collect a compact diagnostic snapshot for 1-click clipboard copy."""
         from zen_relay import get_relay_budget
@@ -2950,6 +3654,8 @@ class AvatarControlApi:
         egress = _redact_value(get_egress_config())
         budget = _redact_value(get_relay_budget())
         snapshot = {
+            "version": _version_state(),
+            "update": _redact_value(self._update_state_for_display()),
             "egress_mode": egress.get("mode"),
             "egress": egress,
             "service_proxy_port_open": _port_open(SERVICE_PROXY_PORT),
@@ -3122,6 +3828,11 @@ class AvatarControlApi:
                 return res
 
             try:
+                for item in _ensure_frozen_install_integration():
+                    failures.append(item)
+            except Exception as exc:
+                failures.append(f"install integration: {exc}")
+            try:
                 deployed = _deploy_scripts_and_shims()
                 if not isinstance(deployed, dict) or not deployed.get("bin_dir"):
                     failures.append("script/shim deployment: no shim directory reported")
@@ -3207,10 +3918,39 @@ class AvatarControlApi:
                         failures.append(f"WARP disconnect: {msg or rc}")
                 except Exception as exc:
                     failures.append(f"WARP disconnect: {exc}")
+            if getattr(sys, "frozen", False):
+                for problem in _remove_switchback_shortcuts():
+                    failures.append(f"shortcut removal: {problem}")
+            updates_dir = DEST_DIR / "updates"
+            if updates_dir.is_dir():
+                shutil.rmtree(updates_dir, ignore_errors=True)
             if DEST_DIR.is_dir():
-                shutil.rmtree(DEST_DIR, ignore_errors=True)
-                if DEST_DIR.exists():
-                    failures.append(f"could not remove {DEST_DIR}")
+                preserve: Path | None = None
+                if getattr(sys, "frozen", False):
+                    try:
+                        running = Path(sys.executable).resolve()
+                        root = DEST_DIR.resolve()
+                        if running.parent == root:
+                            preserve = running
+                    except OSError:
+                        preserve = None
+                if preserve is None:
+                    shutil.rmtree(DEST_DIR, ignore_errors=True)
+                    if DEST_DIR.exists():
+                        failures.append(f"could not remove {DEST_DIR}")
+                else:
+                    # The running frozen exe cannot delete itself; remove
+                    # everything else so a fresh install starts clean.
+                    for child in DEST_DIR.iterdir():
+                        try:
+                            if child.resolve() == preserve:
+                                continue
+                            if child.is_dir() and not child.is_symlink():
+                                shutil.rmtree(child, ignore_errors=True)
+                            else:
+                                child.unlink()
+                        except OSError as exc:
+                            failures.append(f"could not remove {child}: {exc}")
             with self._egress_lock:
                 self._egress_v6 = ""
             if failures:
@@ -3287,15 +4027,191 @@ class AvatarControlApi:
 
 def _attach_parent_console() -> None:
     try:
+        # Preserve redirected stdout/stderr (for example when the release
+        # wizard captures ``Switchback.exe --version``). Only fill missing
+        # streams from the parent console.
+        missing_in = sys.stdin is None
+        missing_out = sys.stdout is None
+        missing_err = sys.stderr is None
+        if not (missing_in or missing_out or missing_err):
+            return
         if ctypes.windll.kernel32.AttachConsole(-1):
-            sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
-            sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace")
-            sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+            if missing_in:
+                sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
+            if missing_out:
+                sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+            if missing_err:
+                sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace")
     except Exception:
         pass
 
 
+def _ensure_std_streams() -> None:
+    """Give windowed builds writable streams so CLI helpers never crash."""
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name, None) is None:
+            try:
+                setattr(
+                    sys,
+                    name,
+                    open(os.devnull, "w", encoding="utf-8", errors="replace"),
+                )
+            except Exception:
+                pass
+
+
+def _update_check_enabled() -> bool:
+    if getattr(versioning, "APP_BUILD_KIND", "release") == "dev":
+        return False
+    raw = os.environ.get("OUC_DISABLE_UPDATE_CHECK", "")
+    return raw.strip().lower() not in ("1", "true", "yes", "on")
+
+
+def _scheduled_update_check_once(
+    paths: updater.UpdatePaths, *, force: bool = False
+) -> dict | None:
+    """Run one auto-check; never raises and skips active apply states."""
+    try:
+        state = updater.read_update_state(paths)
+    except Exception:
+        state = {}
+    if str(state.get("status") or "idle") in updater.ACTIVE_STATUSES:
+        return None
+    channel = ""
+    try:
+        if not force and not updater.update_check_due(paths):
+            return None
+        channel = updater.read_settings(paths)["channel"]
+        check = updater.check_for_update(paths=paths, channel=channel)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "available": False,
+            "error": str(exc),
+            "channel": channel,
+            "current_version": getattr(versioning, "APP_VERSION", ""),
+            "notes": "",
+            "bundle_size": 0,
+            "requires_admin": False,
+        }
+    version_text = (
+        check.manifest.version_text if check.manifest is not None else ""
+    )
+    info = check.available_info() if check.available else None
+    return {
+        "ok": True,
+        "available": bool(check.available),
+        "version": version_text,
+        "channel": check.channel,
+        "reason": check.reason,
+        "current_version": check.current_version,
+        "checked_at": check.checked_at,
+        "notes": str((info or {}).get("notes") or ""),
+        "bundle_size": int((info or {}).get("bundle_size") or 0),
+        "requires_admin": bool((info or {}).get("requires_admin", False)),
+    }
+
+
+def _startup_update_summary(result: dict | None) -> dict:
+    """Shape the first-launch check result for the dashboard prompt."""
+    if not isinstance(result, dict):
+        return {"state": "skipped"}
+    ok = bool(result.get("ok"))
+    return {
+        "state": "done",
+        "ok": ok,
+        "available": bool(result.get("available")) if ok else False,
+        "version": str(result.get("version") or ""),
+        "channel": str(result.get("channel") or ""),
+        "reason": str(result.get("reason") or ""),
+        "error": str(result.get("error") or ""),
+        "current_version": str(
+            result.get("current_version")
+            or getattr(versioning, "APP_VERSION", "")
+        ),
+        "checked_at": int(result.get("checked_at") or time.time()),
+        "notes": str(result.get("notes") or ""),
+        "bundle_size": int(result.get("bundle_size") or 0),
+        "requires_admin": bool(result.get("requires_admin", False)),
+    }
+
+
+def _start_update_scheduler(
+    api: "AvatarControlApi",
+    *,
+    wake_interval: float = 300.0,
+) -> threading.Thread | None:
+    """Check once on every launch, then keep the 24h background check alive."""
+    if not _update_check_enabled():
+        try:
+            api._startup_update_check = {"state": "disabled"}
+        except Exception:
+            pass
+        return None
+    paths = api._get_update_paths()
+    op_lock, _job_lock = api._ensure_update_locks()
+    stop = threading.Event()
+    api._update_scheduler_stop = stop
+    try:
+        api._startup_update_check = {"state": "pending"}
+    except Exception:
+        pass
+
+    def check_once(*, force: bool = False) -> dict | None:
+        if api._update_job_active():
+            return None
+        with op_lock:
+            if api._update_job_active():
+                return None
+            return _scheduled_update_check_once(paths, force=force)
+
+    def loop() -> None:
+        interval = max(5.0, float(wake_interval))
+        force = True
+        while not stop.is_set():
+            result: dict | None = None
+            try:
+                result = check_once(force=force)
+            except Exception as exc:
+                result = {
+                    "ok": False,
+                    "available": False,
+                    "error": str(exc),
+                    "current_version": getattr(versioning, "APP_VERSION", ""),
+                    "notes": "",
+                    "bundle_size": 0,
+                    "requires_admin": False,
+                }
+            if force:
+                try:
+                    api._startup_update_check = _startup_update_summary(result)
+                except Exception:
+                    pass
+                force = False
+            if stop.is_set():
+                break
+            stop.wait(interval)
+
+    thread = threading.Thread(
+        target=loop, daemon=True, name="switchback-update-check"
+    )
+    api._update_scheduler_thread = thread
+    thread.start()
+    return thread
+
+
 def _run_cli_mode(argv: list[str]) -> int | None:
+    if argv and argv[0] in ("--version", "-V"):
+        _attach_parent_console()
+        try:
+            print(versioning.version_summary())
+        except Exception:
+            pass
+        return 0
+    if argv and argv[0] in ("--check-update", "--apply-update", "--update-health"):
+        _attach_parent_console()
+        _ensure_std_streams()
+        return updater._cli(argv)
     if len(argv) >= 2 and argv[0] == "--worker":
         role = argv[1].lower()
         if role == "keeper":
@@ -3418,6 +4334,10 @@ def _log_startup_error(exc: Exception) -> None:
 
 
 def main() -> int:
+    # Detach the onefile _MEI DLL directory before spawning WebView2, workers,
+    # OpenCode, or any other long-lived child. Environment cleaning does not
+    # clear the separately inherited ProcessParameters->DllPath.
+    clear_pyinstaller_dll_directory()
     cli_rc = _run_cli_mode(sys.argv[1:])
     if cli_rc is not None:
         return cli_rc
@@ -3473,6 +4393,8 @@ def main() -> int:
         text_select=True,
     )
     window.events.shown += _enable_dark_titlebar
+    api._window = window
+    api._close_window = getattr(window, "destroy", None)
     start_kwargs: dict = {
         "gui": "edgechromium",
         "debug": False,
@@ -3482,6 +4404,7 @@ def main() -> int:
     if ico_path.is_file():
         start_kwargs["icon"] = str(ico_path)
 
+    _start_update_scheduler(api)
     try:
         webview.start(**start_kwargs)
     except TypeError:
@@ -3496,6 +4419,12 @@ def main() -> int:
         _log_startup_error(exc)
         return 1
     finally:
+        stop = getattr(api, "_update_scheduler_stop", None)
+        if stop is not None:
+            try:
+                stop.set()
+            except Exception:
+                pass
         # Leaving the lane hosting the relay? Keep the patch. Closing it with
         # the workers stopped? Hand the provider back so the client still runs.
         _restore_client_provider()

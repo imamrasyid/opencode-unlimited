@@ -11,10 +11,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import edge_pool
+import versioning
 from ouc_common import (
     BIN_DIR,
+    DEST_DIR,
     GUARD_STATE_FILE,
     LANE_DIR,
+    SCRIPTS_DIR,
     RELAY_PORT,
     SERVICE_PROXY_PORT,
     TASK_GUARD,
@@ -30,6 +33,11 @@ from ouc_common import (
     warp_status,
 )
 from ouc_firewall import is_killswitch_installed
+
+INSTALLED_INFO_FILE = DEST_DIR / versioning.INSTALLED_INFO_FILE
+SCRIPTS_BUILD_INFO_FILE = SCRIPTS_DIR / versioning.BUILD_INFO_FILE
+SCRIPTS_VERSION_FILE = SCRIPTS_DIR / versioning.VERSION_FILE
+UPDATE_STATE_FILE = DEST_DIR / "updates" / "state.json"
 
 
 def _ok(msg: str) -> None:
@@ -158,6 +166,144 @@ def _report_edge_pool(lane_dir: Path | str | None = None) -> None:
         _warn(f"current edge: {last_edge} (not in validated pool)")
 
 
+def _report_version() -> None:
+    """Check running app, deployed scripts, installed.json, exe, and updater state."""
+    try:
+        build = versioning.current_build_info()
+    except Exception as exc:
+        _warn(f"app version could not be read: {exc}")
+        return
+
+    kind = ", dev build" if build.build_kind == "dev" else ""
+    _ok(
+        f"app version: {build.version} ({build.channel}, "
+        f"state schema {build.state_schema}{kind})"
+    )
+
+    scripts_version = None
+    scripts_schema: int | None = None
+    scripts_build_file = Path(SCRIPTS_BUILD_INFO_FILE)
+    scripts_version_file = Path(SCRIPTS_VERSION_FILE)
+    if scripts_build_file.is_file():
+        try:
+            scripts_build = versioning.BuildInfo.from_dict(
+                json.loads(scripts_build_file.read_text(encoding="utf-8"))
+            )
+            scripts_version = scripts_build.version
+            scripts_schema = scripts_build.state_schema
+        except Exception as exc:
+            _bad(f"deployed scripts build_info.json is unreadable: {exc}")
+    elif scripts_version_file.is_file():
+        try:
+            scripts_version = versioning.parse_version(
+                scripts_version_file.read_text(encoding="utf-8").strip()
+            )
+        except Exception as exc:
+            _bad(f"deployed scripts VERSION is unreadable: {exc}")
+
+    if scripts_version is not None:
+        if scripts_version != build.version:
+            _bad(
+                f"deployed scripts are version {scripts_version}, "
+                f"running app is {build.version} - run Install / repair"
+            )
+        elif scripts_schema is not None and scripts_schema != build.state_schema:
+            _bad(
+                f"deployed scripts use state schema {scripts_schema}, "
+                f"running app uses {build.state_schema} - run Install / repair"
+            )
+        else:
+            _ok(f"deployed scripts: version {scripts_version} (matches app)")
+    elif not scripts_build_file.is_file() and not scripts_version_file.is_file():
+        print("       deployed scripts: no version stamp found")
+
+    installed = None
+    installed_path = Path(INSTALLED_INFO_FILE)
+    installed_error = ""
+    if installed_path.is_file():
+        try:
+            installed = versioning.read_installed_info(installed_path)
+        except Exception as exc:
+            installed_error = str(exc)
+            _bad(f"installed.json is unreadable: {exc}")
+
+    if installed is not None:
+        if installed.version != build.version:
+            _bad(
+                f"installed.json version {installed.version} != running app "
+                f"{build.version} - run Install / repair"
+            )
+        elif installed.state_schema != build.state_schema:
+            _bad(
+                f"installed.json state schema {installed.state_schema} != running "
+                f"app state schema {build.state_schema} - run Install / repair"
+            )
+        elif scripts_version is not None and scripts_version != installed.version:
+            _bad(
+                f"deployed scripts version {scripts_version} != installed.json "
+                f"{installed.version} - run Install / repair"
+            )
+        else:
+            _ok(
+                f"installed.json: version {installed.version} "
+                f"({installed.channel}, state schema {installed.state_schema})"
+            )
+
+        canonical_exe = Path(DEST_DIR) / "Switchback.exe"
+        recorded_exe = Path(installed.executable) if installed.executable else None
+        exe_target = canonical_exe if canonical_exe.is_file() else (
+            recorded_exe if recorded_exe is not None and recorded_exe.is_file() else None
+        )
+        if exe_target is None:
+            expected = recorded_exe or canonical_exe
+            _bad(f"installed executable is missing: {expected} - run Install / repair")
+        elif installed.executable_sha256:
+            try:
+                actual_hash = versioning.file_sha256(exe_target)
+            except OSError as exc:
+                _bad(f"installed executable is unreadable: {exc}")
+            else:
+                if actual_hash.lower() == installed.executable_sha256.lower():
+                    _ok(f"installed executable matches installed.json: {exe_target}")
+                else:
+                    _bad(
+                        f"installed executable does not match installed.json "
+                        f"({exe_target}) - run Install / repair"
+                    )
+        else:
+            _warn("installed.json has no executable hash; re-run Install / repair to refresh it")
+    elif not installed_error and not installed_path.exists():
+        if scripts_version is not None:
+            _bad("installed.json is missing while scripts are deployed - run Install / repair")
+        else:
+            _warn("installed.json missing - run Install / repair to record this install")
+
+    update_file = Path(UPDATE_STATE_FILE)
+    if update_file.is_file():
+        try:
+            update_state = json.loads(update_file.read_text(encoding="utf-8"))
+            if not isinstance(update_state, dict):
+                raise ValueError("not a JSON object")
+            status = str(update_state.get("status") or "unknown")
+            target = str(
+                update_state.get("target_version")
+                or update_state.get("version")
+                or "?"
+            )
+            detail = str(update_state.get("last_error") or update_state.get("message") or "")
+            message = f"last update: {status} (target {target})"
+            if detail:
+                message += f" - {detail}"
+            if status in ("failed", "rolled_back", "applying", "pending_health"):
+                _warn(message)
+            else:
+                _ok(message)
+        except Exception as exc:
+            _warn(f"update state is unreadable: {exc}")
+    else:
+        print("       last update: none recorded")
+
+
 def main() -> int:
     global _FAILURE_COUNT
     _FAILURE_COUNT = 0
@@ -173,6 +319,9 @@ def main() -> int:
     print("  Switchback - doctor")
     print("  =============================")
     print("")
+
+    # 0. Version / install consistency
+    _report_version()
 
     # 1. Keeper status
     if _is_mutex_held("OpencodeUnlimitedKeeper"):

@@ -5,13 +5,15 @@ set -u
 
 BRAND="opencode-unlimited"
 DEST="$HOME/.local/share/$BRAND"
+VERSION=""
+[ -f "$DEST/scripts/VERSION" ] && VERSION="$(tr -d '[:space:]' < "$DEST/scripts/VERSION")"
 WARP="$(command -v warp-cli || echo /usr/bin/warp-cli)"
 [ -x "$WARP" ] || WARP="$HOME/.local/bin/warp-cli"
 
 ok(){ echo -e "  \e[32m✓\e[0m $*"; }
 
 echo ""
-echo "  removing Switchback (v5.0)..."
+echo "  removing Switchback${VERSION:+ (v$VERSION)}..."
 echo ""
 
 # stop services first

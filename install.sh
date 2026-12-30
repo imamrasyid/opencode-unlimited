@@ -24,9 +24,12 @@ die(){ bad "$*"; exit 1; }
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]:-}")" 2>/dev/null && pwd)"
 [ -n "$SRC" ] && [ -d "$SRC/scripts" ] || SRC=""   # piped-from-curl: fetch from the repository mirror
 
+VERSION="0.0.1"
+[ -n "$SRC" ] && [ -f "$SRC/VERSION" ] && VERSION="$(tr -d '[:space:]' < "$SRC/VERSION")"
+
 echo ""
 echo "  ==================================================="
-echo "  Switchback (Linux v5.0)"
+echo "  Switchback (Linux v$VERSION)"
 echo "  Created & Maintained by Avatar (Shadowy_Sphinx)"
 echo "  ==================================================="
 echo ""
@@ -170,6 +173,7 @@ else
   done
 fi
 chmod +x "$DEST/scripts/"*.sh
+printf '%s\n' "$VERSION" > "$DEST/scripts/VERSION"
 
 # The Linux lane runs the same hardened HTTP CONNECT proxy as Windows. Bun
 # ignores socks5:// proxy variables, so this proxy is what actually carries

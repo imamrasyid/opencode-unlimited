@@ -20,6 +20,24 @@ $RepoWinDir = Join-Path $PSScriptRoot "src"
 if (-not (Test-Path (Join-Path $RepoWinDir "ouc_common.py"))) {
     $RepoWinDir = Join-Path $PSScriptRoot "windows"
 }
+$RepoVersionFile = Join-Path $PSScriptRoot "VERSION"
+$RepoBuildInfoFile = Join-Path $PSScriptRoot "build_info.json"
+$Version = "0.0.1"
+if (Test-Path -LiteralPath $RepoVersionFile) {
+    $Version = (Get-Content -LiteralPath $RepoVersionFile -Raw).Trim()
+}
+$Channel = "stable"
+$StateSchema = 1
+if (Test-Path -LiteralPath $RepoBuildInfoFile) {
+    try {
+        $bi = Get-Content -LiteralPath $RepoBuildInfoFile -Raw | ConvertFrom-Json
+        if ($bi.version) { $Version = [string]$bi.version }
+        if ($bi.channel) { $Channel = [string]$bi.channel }
+        if ($bi.state_schema) { $StateSchema = [int]$bi.state_schema }
+    } catch {
+        Write-Host "  [!]  build_info.json is unreadable; using VERSION with stable schema 1" -ForegroundColor Yellow
+    }
+}
 
 function Say([string]$Msg) { Write-Host "  $Msg" }
 function Ok([string]$Msg) { Write-Host "  [OK] $Msg" -ForegroundColor Green }
@@ -79,7 +97,7 @@ function Test-IsAdmin {
 
 Write-Host ""
 Write-Host "  ==================================================="
-Write-Host "  Switchback (Windows v5.0)"
+Write-Host "  Switchback (Windows v$Version)"
 Write-Host "  Created & Maintained by Avatar (Shadowy_Sphinx)"
 Write-Host "  ==================================================="
 Write-Host ""
@@ -190,6 +208,14 @@ New-Item -ItemType Directory -Force -Path $ScriptsDest, $BinDest | Out-Null
 Get-ChildItem -LiteralPath $RepoWinDir -Filter "*.py" -File | ForEach-Object {
     Copy-FileAtomic -Source $_.FullName -Destination (Join-Path $ScriptsDest $_.Name)
 }
+if (Test-Path -LiteralPath $RepoVersionFile) {
+    Copy-FileAtomic -Source $RepoVersionFile -Destination (Join-Path $ScriptsDest "VERSION")
+    Copy-FileAtomic -Source $RepoVersionFile -Destination (Join-Path $Dest "VERSION")
+}
+if (Test-Path -LiteralPath $RepoBuildInfoFile) {
+    Copy-FileAtomic -Source $RepoBuildInfoFile -Destination (Join-Path $ScriptsDest "build_info.json")
+    Copy-FileAtomic -Source $RepoBuildInfoFile -Destination (Join-Path $Dest "build_info.json")
+}
 
 $PyArg = Quote-CmdPath $PyExe
 $PywArg = Quote-CmdPath $PywExe
@@ -210,6 +236,105 @@ foreach ($kv in $Wrappers.GetEnumerator()) {
     Write-CmdShim -Path (Join-Path $BinDest $kv.Key) -Content $kv.Value
 }
 Ok "scripts & shims installed in $Dest"
+
+# ---------------------------------------------------------------- Canonical exe + shortcuts + installed.json
+$CanonicalExe = Join-Path $Dest "Switchback.exe"
+$ExeCandidates = @(
+    (Join-Path $PSScriptRoot "Switchback.exe"),
+    (Join-Path $PSScriptRoot "Switchback-Avatar.exe"),
+    (Join-Path $env:USERPROFILE "Downloads\Switchback.exe"),
+    (Join-Path $env:USERPROFILE "Downloads\Switchback-Avatar.exe")
+)
+$ExeSource = $ExeCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+$ExeReady = $false
+if ($ExeSource) {
+    $SrcResolved = (Resolve-Path -LiteralPath $ExeSource).Path
+    $DstResolved = [IO.Path]::GetFullPath($CanonicalExe)
+    if ($SrcResolved -ieq $DstResolved) {
+        $ExeReady = $true
+    } else {
+        try {
+            Copy-FileAtomic -Source $ExeSource -Destination $CanonicalExe
+            $ExeReady = $true
+        } catch {
+            Warn "could not replace ${CanonicalExe} (close Switchback and re-run): $_"
+            if (Test-Path -LiteralPath $CanonicalExe) {
+                $ExeReady = $true
+                Warn "kept existing $CanonicalExe"
+            }
+        }
+    }
+    if ($ExeReady) {
+        if ($SrcResolved -match "(?i)\\Downloads\\") {
+            Ok "migrated portable Switchback.exe from Downloads to $Dest"
+        } else {
+            Ok "Switchback.exe installed in $Dest"
+        }
+    }
+} else {
+    Warn "Switchback.exe not found next to install.ps1 or in Downloads - scripts installed without the app binary"
+}
+
+function New-SwitchbackShortcut([string]$LinkPath, [string]$TargetPath) {
+    $LinkDir = Split-Path -Parent $LinkPath
+    if (-not (Test-Path -LiteralPath $LinkDir)) {
+        New-Item -ItemType Directory -Force -Path $LinkDir | Out-Null
+    }
+    $ws = New-Object -ComObject WScript.Shell
+    $sc = $ws.CreateShortcut($LinkPath)
+    $sc.TargetPath = $TargetPath
+    $sc.WorkingDirectory = Split-Path -Parent $TargetPath
+    $sc.Description = "Switchback control center"
+    $sc.Save()
+}
+
+if ($ExeReady) {
+    $ShortcutTargets = @(
+        @{ Label = "Desktop"; Path = (Join-Path ([Environment]::GetFolderPath("Desktop")) "Switchback.lnk") },
+        @{ Label = "Start Menu"; Path = (Join-Path ([Environment]::GetFolderPath("Programs")) "Switchback.lnk") }
+    )
+    foreach ($st in $ShortcutTargets) {
+        try {
+            New-SwitchbackShortcut -LinkPath $st.Path -TargetPath $CanonicalExe
+            Ok "shortcut created: $($st.Label)"
+        } catch {
+            Warn "could not create $($st.Label) shortcut: $_"
+        }
+    }
+}
+
+# Manual install/repair supersedes any pending updater state, helper, or staging.
+$UpdatesDir = Join-Path $Dest "updates"
+if (Test-Path -LiteralPath $UpdatesDir) {
+    foreach ($sub in @("staging", "downloads", "helper", "backup")) {
+        $SubPath = Join-Path $UpdatesDir $sub
+        if (Test-Path -LiteralPath $SubPath) {
+            Remove-Item -LiteralPath $SubPath -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($leaf in @("state.json", "state.lock", "health.json", "apply.lock")) {
+        $LeafPath = Join-Path $UpdatesDir $leaf
+        if (Test-Path -LiteralPath $LeafPath) {
+            Remove-Item -LiteralPath $LeafPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+$ExeHash = ""
+if ($ExeReady) {
+    $ExeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $CanonicalExe).Hash.ToLowerInvariant()
+}
+$InstalledInfo = [ordered]@{
+    version           = $Version
+    channel           = $Channel
+    state_schema      = $StateSchema
+    installed_at      = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    executable        = $(if ($ExeReady) { $CanonicalExe } else { "" })
+    executable_sha256 = $ExeHash
+    source            = "installer"
+}
+Write-FileTextAtomic -Path (Join-Path $Dest "installed.json") `
+    -Text ($InstalledInfo | ConvertTo-Json) `
+    -Encoding (New-Object System.Text.UTF8Encoding($false))
 
 # ---------------------------------------------------------------- Update User PATH (prepend so shim wins)
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")

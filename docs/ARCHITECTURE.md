@@ -383,6 +383,167 @@ updates the request/byte/rate-limit snapshot in `lane/relay_budget.json`.
 Credentials in proxy strings are redacted before display, logging, and
 diagnostics.
 
+## Versioning and updates
+
+Version identity and version transitions are separate concerns:
+`versioning.py` owns SemVer 2.0.0 parsing/comparison, channels (`stable`,
+`beta`), build identity (`VERSION`, `build_info.json`), installed identity
+(`installed.json`), path/version parsing, and state-schema compatibility;
+`updater.py` owns safe transition between releases. The version line starts at
+`0.0.1` (`stable` as `0.x.y`, `beta` as `0.x.y-beta.N`).
+
+`VERSION` and `build_info.json` in the repo root are the build identity, and
+`versioning.current_build_info()` requires them at runtime. `build_info.json`
+also records `build_kind` (`release` or `dev`; older metadata without the field
+defaults to `release`). The installed copy lives beside the app
+(`%LOCALAPPDATA%\opencode-unlimited\installed.json`) and records the installed
+version, channel, commit, build time, state schema, and the hash of the
+installed executable. The dashboard badge, window title, `--version`, and
+`doctor` all read the same identity; `doctor` appends `, dev build` for dev
+builds. A release is only compatible when its SemVer is newer than the
+installed version (anti-downgrade), its channel matches the selected channel,
+its `min_app` is satisfied, and its `state_schema` is readable by the installed
+app (ranging from `MIN_SUPPORTED_STATE_SCHEMA` to `CURRENT_STATE_SCHEMA`).
+
+`build_multi_exe.ps1` is the dev/baseline builder: it embeds a non-publishable
+identity (`0.0.0-dev.<shortsha>`, suffixed `.dirty` when the tree is dirty),
+`build_kind: dev`, and current source state schema in a temporary metadata
+directory. It never reads or modifies the repository `VERSION` or root
+`build_info.json` and produces no tags, manifests, signatures, or releases; its
+output is the root `Switchback.exe`. `scripts/release.ps1` builds from `VERSION`
+in release mode to `dist\release\Switchback.exe` and packages it. The updater
+(`_validate_identity`) and `release_tool.py manifest` both require
+`build_kind: release`; dev builds skip the automatic update scheduler while the
+manual Update dialog remains available.
+
+### Trust and manifest verification
+
+Each channel publishes a manifest (`stable.json` or `beta.json`) with a
+detached binary RSA PKCS#1 v1.5 SHA-256 signature (`<channel>.json.sig`).
+`update_trust.UPDATE_PUBLIC_KEYS` embeds the RSA-4096 public keys
+(`sb-2026a`, currently signing, and `sb-2026b` for rotation); private keys stay
+offline under `%USERPROFILE%\.switchback-signing` and are never committed or
+given to CI. Verification is pure Python standard library (`hashlib` + `pow()`
+over a parsed DER SubjectPublicKeyInfo key); no third-party crypto dependency.
+The detached signature is verified against the raw manifest bytes before JSON
+parsing or any field is trusted, and strict JSON parsing rejects duplicate keys.
+
+`check_for_update` fetches manifest and signature directly over HTTPS while
+ignoring proxy environment variables and the local lane, with response size and
+URL/redirect validation. It then enforces channel match, newer SemVer, `min_app`,
+and state schema before reporting an update as available. Settings live in
+`updates/settings.json` (channel preference). The dashboard scheduler runs a
+forced check immediately on every launch (`force=True`, bypassing the
+24-hour `AUTO_CHECK_INTERVAL` gate), then keeps the 24-hour cadence alive; it
+runs only for release builds when `OUC_DISABLE_UPDATE_CHECK` is not set, skips
+while an apply/health transition is active, and records
+`startup_check={"state":"disabled"}` for dev builds. The launch result is recorded as
+`startup_check` in the read-only update snapshot, and the dashboard opens a
+startup dialog showing either **Switchback is up to date** with the current
+version or **Update available** with **Update now** / **Later**. **Update now**
+confirms once, downloads and verifies the bundle, then starts the install
+helper and restarts; **Later** dismisses the prompt for the current launch.
+Nothing is downloaded or installed automatically.
+
+### Staging, apply, and rollback
+
+`stage_update` downloads the bundle over the same direct-HTTPS path, checks
+bundle byte size and SHA-256, validates every archive entry against the
+manifest (path allowlist, zip-slip rejection, file count/size limits, per-file
+SHA-256), and extracts into `updates/staging/<version>`. Update state moves
+`idle -> downloading -> staged` (failure records `failed`); state lives in
+`updates/state.json` under a cross-process lock with bounded history and is
+written atomically. `Switchback` bundles are single-bundle releases: the exe,
+`scripts/`, `VERSION`, `build_info.json`, and wrapper shims are replaced
+together so a mixed-version install cannot happen.
+
+`spawn_apply_helper` requires a staged update, the canonical
+`%LOCALAPPDATA%\opencode-unlimited\Switchback.exe`, and `installed.json`,
+transitions state to `applying`, and launches a detached helper
+(`--apply-update` with a single-use token). The dashboard closes so files can
+be swapped. The helper uses `updates/apply.lock`, pauses the keeper/guard/
+watchdog workers (preserving `workers_off.flag` and disabled tasks so restore
+does not resurrect user-stopped workers), snapshots and backs up the current
+bundle into `updates/backup/`, swaps files transactionally, and runs the new
+canonical exe with `--update-health --expected-version <v> --token <t>`. The
+health stamp writes `updates/health.json` and exits 0/1. Success transitions to
+`committed` and relaunches the dashboard; failure (or a failed swap) restores
+the backup, resumes workers per the snapshot, and records `rolled_back`/
+`failed` in `updates/state.json` and `lane/update.log`. A failed rollback is
+reported as failed rather than hidden. `--version`, `--check-update`,
+`--apply-update`, and `--update-health` are routed from the CLI before GUI
+startup; `doctor` reports the installed version, deployed scripts version, exe
+identity, compatibility, and the last update state.
+
+Changing the channel in the dashboard persists `updates/settings.json` and
+discards any update staged for another channel (`updates/staging`,
+`updates/downloads`, available/staged state cleared). The top action bar
+exposes a single **Check Update** button that opens the Update dialog; the
+dialog shows current version, channel selector, status/notes, and Check /
+Download / Install & restart actions using thread-based background jobs and an
+explicit `UpdatePaths(dest_dir=..., lane_dir=...)` so tests never touch the
+real per-user directory. The startup update dialog shares the same snapshot and
+jobs: **Details** opens the full Update dialog, **Later** dismisses it, and
+**Update now** downloads with `download_update`, waits for the verified staged
+result, then invokes `install_update` without a second confirmation (a single
+confirmation dialog precedes the flow). Install always requires explicit user
+confirmation and closes the dashboard only after the helper starts.
+
+`scripts/release_tool.py` is the offline release tool:
+`bundle` (exe + worker scripts + VERSION + build_info.json into a deterministic
+zip; default exe `dist/release/Switchback.exe`), `manifest` (inspect the zip,
+verify its embedded identity, and write `<channel>.json`), `sign` (OpenSSL
+PKCS#1 v1.5 SHA-256 detached signature; refuses keys inside the repo),
+`checksums` (`SHA256SUMS` + optional raw signature), and `verify` (checks a
+manifest against embedded or offline keys). The bundle worker list is derived
+from `avatar_ui._WORKER_FILES` via AST and extended with `versioning.py`,
+`update_trust.py`, and `updater.py`. `manifest` rejects dev bundles and any
+`VERSION`/`build_info.json` that disagrees with the requested version, channel,
+or state schema.
+
+The interactive release wizard wraps a release build and those tools on the
+maintainer's machine; it requires a clean tree, OpenSSL, the offline key, and
+`gh auth login`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1
+```
+
+The wizard validates `VERSION`/root metadata and source state schema, builds
+the release executable into `dist\release\Switchback.exe` through the shared
+`scripts/build_common.ps1` engine (leaving the root baseline `Switchback.exe`
+untouched), checks `--version` and generated metadata, prompts for release
+notes, runs `bundle -> manifest -> sign -> verify -> checksums`, prints every
+artifact with its SHA-256, and asks a default-No confirmation before
+`gh release create v<version>`. It never commits or pushes git history. On
+success it downloads `/releases/latest/download/stable.json` and its `.sig`,
+checks the served bytes match the local signed manifest, and re-verifies the
+signature; if upload fails, `-PublishOnly` retries from the verified
+`dist\release` artifacts without rebuilding (the recorded build commit must
+still match `HEAD`). The wizard currently publishes stable `X.Y.Z` only.
+
+The underlying offline steps remain available directly:
+
+```powershell
+python scripts/release_tool.py bundle --version 0.0.2 --channel stable
+python scripts/release_tool.py manifest `
+  --bundle dist/release/Switchback-0.0.2-win64.zip `
+  --version 0.0.2 --channel stable --notes-file notes.md `
+  --out dist/release/stable.json
+python scripts/release_tool.py sign --input dist/release/stable.json `
+  --key-id sb-2026a --use-embedded-key
+python scripts/release_tool.py verify --manifest dist/release/stable.json `
+  --key-id sb-2026a
+python scripts/release_tool.py checksums `
+  --files dist/release/Switchback.exe dist/release/Switchback-0.0.2-win64.zip dist/release/stable.json `
+  --key-id sb-2026a --use-embedded-key
+```
+
+Upload `Switchback.exe`, the bundle zip, `<channel>.json`, `<channel>.json.sig`,
+`SHA256SUMS`, and `SHA256SUMS.sig` as GitHub release assets. Private keys stay
+under `%USERPROFILE%\.switchback-signing`; `release_tool.py` refuses to read or
+write them inside the repository.
+
 ## Windows install, firewall, and desktop copy
 
 `install.ps1` checks for a real OpenCode CLI, deploys scripts and `.cmd` shims
@@ -392,12 +553,22 @@ the Keeper, Guard, and Watchdog logon tasks with Task Scheduler, and keeps the
 HKCU `Run` fallback only for tasks whose registration was refused. It clears
 stale `Run` values for tasks that did register, wires `service.json` to
 `127.0.0.1:41987`, wires the model relay with `zen_relay.py --wire`, and runs
-`doctor.py`. `uninstall.ps1` writes `workers_off.flag` first, removes tasks and
+`doctor.py`. It also installs `Switchback.exe` to the canonical
+`%LOCALAPPDATA%\opencode-unlimited\Switchback.exe` (accepting
+`Switchback-Avatar.exe`, or a portable copy from `Downloads`, and copying
+rather than deleting the source), creates Desktop and Start Menu
+`Switchback.lnk` shortcuts, mirrors `VERSION`/`build_info.json` to the data
+root, and clears any pending `updates/` state/staging/helper/backup so a
+manual repair supersedes an interrupted automatic update. A frozen app's
+Install / repair does the same integration in `avatar_ui.py`, gated on
+`sys.frozen`. `uninstall.ps1` writes `workers_off.flag` first, removes tasks and
 `Run` values with verification, unwires the model relay, strips the service
 proxy env keys from the CLI and `service.json`, deletes both firewall rules with
-verification, removes the PATH entry with verification, disconnects WARP, deletes
-the local data root with verification, and exits `1` if any step fails. OpenCode
-chats/projects and the WARP install are left untouched.
+verification, removes the PATH entry with verification, disconnects WARP, removes
+both shortcuts and the `updates/` directory with verification, deletes the local
+data root with verification, and exits `1` if any step fails. A frozen
+dashboard uninstall preserves the currently running executable while removing
+its siblings. OpenCode chats/projects and the WARP install are left untouched.
 
 `ouc_firewall.py` (`install|remove|status`) manages two outbound rules:
 `OUC_LEAKGUARD_CLI` for the real CLI `.exe` and `OUC_LEAKGUARD_DESKTOP` for the
@@ -448,6 +619,12 @@ Everything lives under one root so an uninstall can find all of it.
 | `keeper.pause`, `keeper.pause.lock` | rotation lease (`until`, `reason`, `pid`, `token`) and its lock |
 | `desktop/state.json`, `desktop/header.bin` | desktop copy patch state and original archive header baseline |
 | `desktop/wanted.flag`, `desktop/restore.flag`, `desktop/brand.lock`, `desktop/brand.log` | deferred apply/restore intents, lock, history |
+| `VERSION`, `build_info.json`, `installed.json` | build/installed release identity (version, channel, state schema, commit, exe hash) |
+| `updates/state.json`, `updates/state.lock` | update status, available/staged release, progress, errors, bounded history |
+| `updates/settings.json` | selected update channel (`stable`/`beta`) |
+| `updates/staging/`, `updates/downloads/` | verified staged release files and download scratch |
+| `updates/backup/`, `updates/helper/`, `updates/health.json`, `updates/apply.lock` | apply backup, helper lease/token, health-check stamp, single-apply lock |
+| `lane/update.log` | update check, download, apply, rollback, and health history |
 | `scripts/` | deployed copies of `src/*.py` the workers import |
 | `bin/` | CLI shims on PATH |
 
@@ -491,6 +668,13 @@ never imports a half-written file. Nothing runs during the swap.
     it once.
 13. Firewall rules target only the OpenCode CLI/Desktop executables, require
     Administrator, and are verified on removal.
+14. An update manifest is trusted only after its detached RSA signature verifies
+    against an embedded public key; private keys never enter the repo or CI.
+    Updates are never downloaded/installed without user confirmation, never
+    downgrade, and never mix versions: exe, scripts, VERSION, and build_info.json
+    swap as one bundle, with automatic rollback when the new build fails its
+    health check. Manual install/repair and channel switches discard stale
+    staged updates.
 
 ## Failure modes
 
@@ -516,10 +700,15 @@ never imports a half-written file. Nothing runs during the swap.
 | desktop patch breaks app start | Electron asar integrity fuse enabled | `desktop_brand` refuses and writes nothing |
 | relay hangs or saves truncated body | unvalidated Content-Length/chunked framing | `zen_relay` returns 400, logs stream errors, closes connection |
 | corrupt client config touched | invalid JSON or non-object config | `--wire/--unwire` exit 1 and leave file untouched |
+| update manifest or bundle tampered | signature/hash/path validation failure | `updater` rejects before parse/stage; state records `failed` |
+| new version fails to start after update | health check failure | apply helper restores backup, resumes workers, records `rolled_back` |
+| mixed-version install or half-swapped files | partial file replacement | single-bundle transactional swap with backup and `updates/apply.lock` |
+| update staged for the wrong channel | user switches channel | dashboard settings write clears staged download/state |
+| shutdown warning `Failed to remove temporary directory: ..._MEI...` | onefile DLL search directory inherited by long-lived children via `ProcessParameters->DllPath` | `ouc_common.clear_pyinstaller_dll_directory()` at `avatar_ui.main()` start; `clean_child_env` strips `_PYI_*`/`_MEI` from child environments |
 
 ## Tests
 
-`python -m unittest discover -s tests` runs the suite (493 unit tests on
+`python -m unittest discover -s tests` runs the suite (627 unit tests on
 Windows). The tests that matter for this document:
 
 - `test_relay_route.py` covers the wire/unwire round trip, snapshot preservation,
@@ -528,7 +717,8 @@ Windows). The tests that matter for this document:
   pickup
 - `test_reliability.py` covers edge failover, the bind-free TUN path, strict
   routing, the free-wall latch, auto-repair action limits/cooldowns, state-file
-  locking, and auto-resume queue behavior
+  locking, auto-resume queue behavior, and onefile child-environment/DLL-path
+  isolation
 - `test_edge_pool.py` covers seed labelling, discovery/validation, the WARP
   health gate, TTL cache, runtime feedback merge and stale-validation guards,
   validated-over-seed selection, proxy/UI integration, and doctor output
@@ -550,6 +740,19 @@ Windows). The tests that matter for this document:
 - `test_route_ownership.py`, `test_account_pool.py`, `test_keeper_handover.py`,
   and `test_tor_lane.py` cover route isolation, account switching, WARP-to-Tor
   handover, and Tor exit selection
+- `test_versioning.py` covers SemVer ordering/parsing, channel rules,
+  build/installed identity, compatibility gates, and version CLI output
+- `test_updater.py` covers HTTPS URL validation, stdlib RSA verification, strict
+  manifest/schema validation, update checks, staging limits, and public state
+- `test_updater_apply.py` covers transactional apply/rollback, health stamps,
+  anti-downgrade, worker pause/restore preserving `workers_off.flag`, apply
+  locking, and helper CLI behavior
+- `test_release_tool.py` covers bundle layout/determinism, manifest generation,
+  offline OpenSSL signing boundaries, checksums, and verification
+- `test_stage3_integration.py` covers dashboard update API/jobs, channel
+  invalidation, scheduler kill switch, forced launch check and startup summary,
+  CLI routing, frozen install/uninstall helpers, installer/uninstaller scripts,
+  dashboard update controls, and the startup Update now/Later prompt
 
 ## Where to change what
 
@@ -566,5 +769,10 @@ Windows). The tests that matter for this document:
 | firewall kill-switch rules | `ouc_firewall.py` |
 | desktop copy patch | `desktop_brand.py` |
 | install, tasks, service wiring, auto-repair | `avatar_ui.py`, `install.ps1`, `uninstall.ps1` |
+| version identity/channels/compatibility | `versioning.py`, `VERSION`, `build_info.json` |
+| embedded update signing keys | `update_trust.py` |
+| update check/stage/apply/rollback/health | `updater.py` |
+| offline release bundling/signing/checksums | `scripts/release_tool.py` |
 | dashboard markup | `src/ui/index.html` |
+| onefile DLL-directory isolation / child environments | `ouc_common.py` |
 | health checks/exit status | `doctor.py` |

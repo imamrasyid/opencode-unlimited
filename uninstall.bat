@@ -1,5 +1,5 @@
 @echo off
-:: Switchback v5.0 Windows uninstaller
+:: Switchback Windows uninstaller
 setlocal
 set "SCRIPT_DIR=%~dp0"
 set "NOPAUSE=0"

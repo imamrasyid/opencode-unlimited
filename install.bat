@@ -1,5 +1,5 @@
 @echo off
-:: Switchback v5.0 Windows installer
+:: Switchback Windows installer
 setlocal
 set "SCRIPT_DIR=%~dp0"
 set "NOPAUSE=0"

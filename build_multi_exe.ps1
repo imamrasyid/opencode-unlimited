@@ -1,12 +1,19 @@
 <#
 .SYNOPSIS
-    Builds Switchback.exe v5.0 (standalone multi-egress Windows GUI executable).
-    Supports Cloudflare WARP /64, Tor Network (SOCKS5), Custom Proxies, and Clean Endpoints.
-    Keeps Switchback-Avatar.exe unchanged.
+    Builds the local Switchback.exe baseline from the current working tree.
+.DESCRIPTION
+    Dev/baseline builder. It does not read or modify the release VERSION or
+    root build_info.json, and it does not create tags, release manifests,
+    signatures, checksums, or GitHub releases. The executable embeds a
+    non-publishable dev identity (0.0.0-dev.<commit>[.dirty]); automatic update
+    checks are skipped for dev builds, while a manual update check can still
+    offer a newer official release.
 #>
 [CmdletBinding()]
 param(
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [ValidateSet("stable", "beta")]
+    [string]$Channel = "stable"
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,140 +26,35 @@ if (-not $Root) {
     }
 }
 
-if (-not $SkipTests) {
-    Write-Host "Running pre-build test suite..." -ForegroundColor Cyan
-    & python -m unittest discover -s (Join-Path $Root "tests")
-    if ($LASTEXITCODE -ne 0) {
-        throw "Pre-build tests failed with exit code $LASTEXITCODE. Fix tests or pass -SkipTests."
-    }
-}
+. (Join-Path $Root "scripts\build_common.ps1")
+
 $SrcDir = Join-Path $Root "src"
 if (-not (Test-Path (Join-Path $SrcDir "avatar_ui.py"))) {
     $SrcDir = Join-Path $Root "windows"
 }
-$SpecWork = Join-Path $env:TEMP "ouc-multi-build"
-$StageDir = Join-Path $SpecWork "dist"
 
-. (Join-Path $Root "scripts\build_common.ps1")
-
-if (Test-Path $SpecWork) { Remove-Item $SpecWork -Recurse -Force -ErrorAction SilentlyContinue }
-New-Item -ItemType Directory -Force -Path $SpecWork, $StageDir | Out-Null
-
-$PyInstaller = Get-Command pyinstaller.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
-if (-not $PyInstaller) {
-    throw "pyinstaller.exe not found in PATH."
+if (-not $SkipTests) {
+    Write-Host "Running pre-build test suite..." -ForegroundColor Cyan
+    & python -m unittest discover -s (Join-Path $Root "tests") -p "test_*.py"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Pre-build tests failed with exit code $LASTEXITCODE. Fix tests or pass -SkipTests."
+    }
 }
 
-# Dynamically locate webview, pythonnet, and clr_loader packages
-$WebviewDir = ((& python -c "import webview, os; print(os.path.dirname(webview.__file__))") | Select-Object -Last 1).Trim()
-$PythonnetDir = ((& python -c "import pythonnet, os; print(os.path.dirname(pythonnet.__file__))") | Select-Object -Last 1).Trim()
-$ClrLoaderDir = ((& python -c "import clr_loader, os; print(os.path.dirname(clr_loader.__file__))") | Select-Object -Last 1).Trim()
-
-$WvHooks = Join-Path $WebviewDir "__pyinstaller"
-$PnHooks = Join-Path $PythonnetDir "_pyinstaller"
-
-$Excludes = @(
-    "torch", "torchvision", "ultralytics", "cv2", "numpy", "pandas", "scipy",
-    "matplotlib", "scikit-learn", "sklearn", "sympy", "pyarrow", "polars",
-    "streamlit", "selenium", "frida", "PIL", "yfinance", "sqlalchemy",
-    "uvicorn", "starlette", "Flask", "altair", "plotly", "networkx",
-    "webview.platforms.android", "webview.platforms.gtk", "webview.platforms.qt", "webview.platforms.cocoa"
-)
-
-$IconPath = Join-Path $SrcDir "assets\avatar.ico"
-if (-not (Test-Path $IconPath)) {
-    $IconPath = Join-Path $Root "windows\assets\avatar.ico"
-}
-
-$VersionFile = Join-Path $SpecWork "version_multi.txt"
-New-OucVersionFile -Path $VersionFile -ExeName "Switchback.exe" `
-    -Description "Switchback multi-egress control center"
-
-$ArgsList = @(
-    "--noconfirm",
-    "--clean",
-    "--onefile",
-    "--windowed",
-    "--noupx",
-    "--name", "Switchback",
-    "--icon", $IconPath,
-    "--version-file", $VersionFile,
-    "--distpath", $StageDir,
-    "--workpath", (Join-Path $SpecWork "work"),
-    "--specpath", $SpecWork,
-    "--paths", $SrcDir,
-    "--collect-all", "webview",
-    "--collect-all", "pythonnet",
-    "--collect-all", "clr_loader",
-    "--add-data", ((Join-Path $SrcDir "ui\index.html") + ";src\ui"),
-    "--add-data", ((Join-Path $SrcDir "ui\index.html") + ";windows\ui"),
-    "--add-data", ((Join-Path $SrcDir "ui\index.html") + ";ui"),
-    "--add-data", ((Join-Path $SrcDir "assets\avatar.ico") + ";src\assets"),
-    "--add-data", ((Join-Path $SrcDir "assets\avatar.ico") + ";windows\assets"),
-    "--add-data", ((Join-Path $SrcDir "assets\avatar.ico") + ";assets"),
-    "--add-data", ((Join-Path $SrcDir "*.py") + ";src"),
-    "--add-data", ((Join-Path $SrcDir "*.py") + ";windows"),
-    "--add-data", ((Join-Path $WebviewDir "lib") + ";webview\lib"),
-    "--add-data", ((Join-Path $WebviewDir "js") + ";webview\js"),
-    "--add-data", ((Join-Path $WebviewDir "lib\runtimes") + ";runtimes"),
-    "--add-data", ((Join-Path $WebviewDir "lib\Microsoft.Web.WebView2.Core.dll") + ";."),
-    "--add-data", ((Join-Path $WebviewDir "lib\Microsoft.Web.WebView2.WinForms.dll") + ";."),
-    "--add-data", ((Join-Path $WebviewDir "lib\WebBrowserInterop.x64.dll") + ";."),
-    "--add-data", ((Join-Path $WebviewDir "lib\runtimes\win-x64\native\WebView2Loader.dll") + ";."),
-    "--hidden-import", "webview",
-    "--hidden-import", "webview.platforms.winforms",
-    "--hidden-import", "webview.platforms.edgechromium",
-    "--hidden-import", "clr",
-    "--hidden-import", "pythonnet",
-    "--hidden-import", "clr_loader",
-    "--hidden-import", "bottle",
-    "--hidden-import", "psutil",
-    "--hidden-import", "ouc_common",
-    "--hidden-import", "ouc_firewall",
-    "--hidden-import", "edge_pool",
-    "--hidden-import", "zen_proxy",
-    "--hidden-import", "zen_relay",
-    "--hidden-import", "zen_lane",
-    "--hidden-import", "ouc_watchdog",
-    "--hidden-import", "warp_keeper",
-    "--hidden-import", "zen_guard",
-    "--hidden-import", "zen_hop",
-    "--hidden-import", "doctor",
-    "--hidden-import", "tor_manager",
-    "--hidden-import", "proxy_chain",
-    "--hidden-import", "clean_endpoint",
-    "--hidden-import", "auto_resume",
-    "--hidden-import", "desktop_brand"
-)
-
-if (Test-Path $WvHooks) {
-    $ArgsList += @("--additional-hooks-dir", $WvHooks)
-}
-if (Test-Path $PnHooks) {
-    $ArgsList += @("--additional-hooks-dir", $PnHooks)
-}
-
-foreach ($ex in $Excludes) {
-    $ArgsList += @("--exclude-module", $ex)
-}
-$ArgsList += (Join-Path $SrcDir "avatar_ui.py")
-
-Write-Host "Building Switchback.exe..." -ForegroundColor Cyan
-& $PyInstaller @ArgsList
-if ($LASTEXITCODE -ne 0) {
-    throw "PyInstaller exited with code $LASTEXITCODE"
-}
-
-$BuiltExe = Join-Path $StageDir "Switchback.exe"
-if (-not (Test-Path $BuiltExe)) {
-    throw "Expected output executable missing: $BuiltExe"
-}
-
-Invoke-OucCodeSign -Path $BuiltExe | Out-Null
-
+$Version = Get-OucDevVersion -Root $Root
 $OutExe = Join-Path $Root "Switchback.exe"
-Publish-OucExe -BuiltExe $BuiltExe -TargetExe $OutExe
 
-Remove-Item $SpecWork -Recurse -Force -ErrorAction SilentlyContinue
-$SizeMB = [math]::Round((Get-Item $OutExe).Length / 1MB, 2)
-Write-Host "Successfully built: $OutExe ($SizeMB MB)" -ForegroundColor Green
+Write-Host "Dev identity: $Version" -ForegroundColor DarkGray
+$Result = Build-OucExecutable `
+    -Root $Root `
+    -SrcDir $SrcDir `
+    -ExeName "Switchback" `
+    -Description "Switchback multi-egress control center" `
+    -Version $Version `
+    -Channel $Channel `
+    -BuildKind "dev" `
+    -OutputExe $OutExe
+
+$SizeMB = [math]::Round($Result.SizeBytes / 1MB, 2)
+Write-Host "Built dev baseline: $($Result.ExePath) ($Version, $SizeMB MB)" -ForegroundColor Green
+Write-Host "VERSION and root build_info.json were not modified." -ForegroundColor DarkGray

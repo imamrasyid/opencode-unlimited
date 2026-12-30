@@ -242,6 +242,7 @@ class DoctorExitCodeTests(unittest.TestCase):
             "_is_mutex_held": mock.Mock(return_value=True),
             "_task_exists": mock.Mock(return_value=True),
             "_report_edge_pool": mock.Mock(),
+            "_report_version": mock.Mock(),
             "find_warp_cli": mock.Mock(return_value="warp-cli.exe"),
             "warp_status": mock.Mock(return_value=(True, "warp", "Connected")),
             "get_warp_local_v6": mock.Mock(return_value="2606:4700:110::1"),

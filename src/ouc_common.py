@@ -223,6 +223,48 @@ def _is_pyinstaller_mei_path(entry: str, meipass: str = "") -> bool:
     return False
 
 
+_MEI_DLL_DIRECTORY_HANDLE: object | None = None
+
+
+def clear_pyinstaller_dll_directory() -> bool:
+    """Stop the onefile bootloader's DLL directory from leaking to children.
+
+    PyInstaller's Windows onefile bootloader calls ``SetDllDirectoryW`` with
+    the ``_MEI`` directory in the runtime child. Windows copies that process
+    DLL directory into every child's ``ProcessParameters->DllPath`` at
+    ``CreateProcess`` time, even when ``Popen`` receives a cleaned
+    environment. Long-lived children (OpenCode Desktop, opencode-cli,
+    ``rust-anything.exe`` MCP servers, WebView2, terminals, workers) then
+    resolve DLLs such as ``VCRUNTIME140.dll`` from Switchback's ``_MEI``
+    directory and keep them mapped after the dashboard exits, which makes
+    the bootloader fail to remove its temporary directory.
+
+    Clear the inherited DLL directory in our own process and register
+    ``_MEIPASS`` as a process-local user DLL directory so lazy imports of
+    bundled modules keep working. Children launched afterwards inherit an
+    empty DllPath; the user DLL directory is not inherited.
+    """
+    global _MEI_DLL_DIRECTORY_HANDLE
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return False
+    ok = False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        set_dll_directory = kernel32.SetDllDirectoryW
+        set_dll_directory.argtypes = [ctypes.c_wchar_p]
+        set_dll_directory.restype = ctypes.c_int
+        ok = bool(set_dll_directory(None))
+    except Exception:
+        ok = False
+    meipass = str(getattr(sys, "_MEIPASS", "") or "")
+    if meipass and _MEI_DLL_DIRECTORY_HANDLE is None:
+        try:
+            _MEI_DLL_DIRECTORY_HANDLE = os.add_dll_directory(meipass)
+        except Exception:
+            pass
+    return ok
+
+
 def clean_child_env(
     extra: dict[str, str] | None = None,
     *,
@@ -236,6 +278,10 @@ def clean_child_env(
     the children can load DLLs from ``_MEI`` and block onefile cleanup,
     which makes the bootloader show its "Failed to remove temporary
     directory" warning. Stale variables also confuse nested onefile apps.
+
+    Environment cleaning alone is not enough on Windows: the process DLL
+    directory is also inherited separately via ``ProcessParameters.DllPath``;
+    see :func:`clear_pyinstaller_dll_directory`.
     """
     env = {
         key: value

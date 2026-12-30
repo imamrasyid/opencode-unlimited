@@ -4,8 +4,74 @@ Newest first. Version numbers match the badge in the README.
 
 ## Unreleased
 
-Windows hardening pass (`eae3e56`): routing, auto-resume, recovery workers, and
-the installers. Version stays `5.0` until the next release.
+### 0.0.1 - versioning and updater engine
+
+Switchback now has a SemVer release identity and a signed, rollback-safe
+updater for Windows.
+
+- **Versioning engine.** `VERSION` and `build_info.json` feed
+  `versioning.py` (SemVer 2.0.0, `stable`/`beta` channels, compatibility and
+  state-schema rules, `installed.json`, exe hash). The dashboard badge/window
+  title, `--version`, and `doctor` report the same version and channel;
+  compatibility checks block downgrades and unreadable state schemas.
+- **Signed update manifests.** Each channel publishes a manifest plus a
+  detached RSA PKCS#1 v1.5 SHA-256 signature from offline RSA-4096 keys.
+  Embedded public keys (`sb-2026a`, plus `sb-2026b` for rotation) verify
+  manifests with stdlib-only code; strict JSON parsing and redirect/size caps
+  guard the fetch. `scripts/release_tool.py` builds bundles, manifests,
+  checksums, and signatures offline without committing private keys.
+- **Verified staging.** Bundle size/SHA-256 and every extracted file are checked
+  against the manifest, with path allowlists, zip-slip rejection, and extraction
+  limits. Updates are fetched directly over HTTPS (ignoring the lane and proxy
+  environment) and staged under `updates/`; nothing changes until the user
+  confirms.
+- **Transactional apply/rollback.** A detached helper waits for the dashboard
+  to exit, pauses workers (preserving `workers_off.flag`), backs up and swaps
+  the exe, scripts, shims, `VERSION`, and `build_info.json` as one bundle, then
+  runs the new build's health check. Failure restores the previous bundle and
+  resumes workers; state and history live in `updates/state.json` and
+  `lane/update.log`.
+- **Dashboard and CLI.** The top action bar exposes a single **Check Update**
+  button that opens an Update dialog with current version, channel selector,
+  status/notes, and Check / Download / Install & restart actions. Every launch
+  forces an immediate background check (ignoring the 24-hour cache) and opens a
+  startup update dialog that reports current version up to date or the
+  available version, with **Update now** and **Later** actions; **Update now**
+  downloads, verifies, and installs after one confirmation, and the 24-hour
+  background check continues afterward. Switching channels discards a staged
+  update from the other channel. CLI entry points: `--version`,
+  `--check-update`, internal `--apply-update`, and `--update-health`.
+- **Installer and build.** Windows install/repair installs or migrates
+  `Switchback.exe` to `%LOCALAPPDATA%\opencode-unlimited\Switchback.exe`,
+  creates Desktop/Start Menu shortcuts, mirrors identity files, and clears
+  stale staged updates. Uninstall removes shortcuts and update state while
+  preserving a running frozen executable. PyInstaller builds bundle
+  `versioning`, `update_trust`, and `updater`.
+- **Dev baseline vs. release packaging.** `build_multi_exe.ps1` (and legacy
+  `build_exe.ps1`) are dev/baseline builders sharing the PyInstaller recipe in
+  `scripts/build_common.ps1`; they embed `build_kind: dev` and a
+  `0.0.0-dev.<commit>[.dirty]` identity without reading or modifying `VERSION`
+  or root `build_info.json`. Dev builds skip automatic update checks (manual
+  checks still work), while the updater and release manifest tool reject
+  non-release bundles. `scripts/release.ps1` is the interactive release wizard:
+  preflight clean tree/tag/OpenSSL/key/`gh auth`, release build to
+  `dist\release\Switchback.exe` (root baseline untouched), `--version` and
+  metadata verification, notes prompt, bundle/manifest/sign/verify/checksums,
+  artifact/SHA-256 table, default-No GitHub publish confirmation, published
+  manifest byte/signature verification, and `-PublishOnly` retry without
+  rebuilding; it never commits or pushes. `_attach_parent_console` now preserves redirected stdout/stderr so the
+  wizard can capture `Switchback.exe --version`.
+- **Fixed `_MEI` shutdown cleanup warning.** `clear_pyinstaller_dll_directory()`
+  clears the onefile bootloader's inherited DLL search directory at the start
+  of `avatar_ui.main()` and re-registers `_MEIPASS` as a process-local DLL
+  directory. WebView2, OpenCode Desktop/CLI, `rust-anything.exe`, workers, and
+  shims now spawn with an empty inherited `DllPath` instead of resolving
+  `VCRUNTIME140.dll` from `_MEI`, so the folder is no longer locked when the
+  dashboard exits.
+
+### Windows hardening pass (`eae3e56`)
+
+Routing, auto-resume, recovery workers, and the installers.
 
 ### Fixed
 

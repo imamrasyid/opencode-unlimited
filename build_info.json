@@ -1,0 +1,8 @@
+{
+  "version": "0.0.1",
+  "channel": "stable",
+  "state_schema": 1,
+  "build_kind": "release",
+  "built_at": "2026-12-30T02:45:20Z",
+  "git_commit": "41c17d15797f"
+}

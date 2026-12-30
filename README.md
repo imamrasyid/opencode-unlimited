@@ -1,6 +1,6 @@
 # Switchback
 
-[![Version](https://img.shields.io/badge/version-5.0-6b8cff?style=flat-square)](#)
+[![Version](https://img.shields.io/badge/version-0.0.1-6b8cff?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg?style=flat-square)](https://opensource.org/licenses/MIT)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078d4?style=flat-square)](#linux)
 
@@ -65,7 +65,56 @@ dashboard Maintenance menu) deploys the workers, registers the logon tasks with
 the Watchdog, wires the OpenCode service proxy and model relay, installs the
 firewall rules when elevated, clears `lane/workers_off.flag`, and runs `doctor`.
 `uninstall.ps1` reverses all of it and verifies that the tasks, Run-key entries,
-firewall rules, PATH entry, and data folder are gone.
+firewall rules, PATH entry, and data folder are gone. The installer also
+installs or migrates `Switchback.exe` to the canonical
+`%LOCALAPPDATA%\opencode-unlimited\Switchback.exe` (including a portable copy
+from `Downloads`) and creates Desktop and Start Menu shortcuts.
+
+## Updates and channels
+
+Switchback starts its SemVer line at `0.0.1`, with two release channels:
+`stable` (`0.x.y`) and `beta` (`0.x.y-beta.N`). The top action bar hosts a
+single **Check Update** button; it opens the Update dialog where you can pick
+the channel, see status and release notes, and check, download, or install.
+Every launch immediately forces a signed update check and shows a small
+startup dialog with the result: either **Switchback is up to date** with the
+current version, or **Update available** with **Update now** / **Later**. The
+check also repeats in the background every 24 hours. Nothing is downloaded or
+installed until you confirm (**Update now** asks once before downloading;
+**Later** dismisses the prompt for this launch). Development/baseline builds
+carry a `0.0.0-dev.<commit>` identity and skip the automatic check; the manual
+**Check Update** dialog still works. Only bundles with `build_kind: release`
+are accepted by the updater.
+
+- **Signed manifests.** Each channel publishes `<channel>.json` plus a detached
+  RSA PKCS#1 v1.5 SHA-256 `.sig` from an offline RSA-4096 key. The app embeds
+  only the public keys (`sb-2026a`, with `sb-2026b` ready for rotation); private
+  keys stay offline and are never in the repo, CI, or release assets. The
+  signature is verified with Python's standard library before the manifest is
+  parsed or trusted.
+- **Verified bundles.** After the manifest passes signature, channel,
+  anti-downgrade, `min_app`, and `state_schema` checks, the release bundle is
+  downloaded directly over HTTPS (bypassing the local lane and proxy
+  environment), checked for size and SHA-256, and every file is verified
+  against the manifest with zip-slip and extracted-size limits. It is then
+  staged under `updates/`; the running install is unchanged until **Install &
+  restart**.
+- **Transactional apply and rollback.** A helper process waits for the dashboard
+  to exit, pauses the workers, backs up the current bundle, swaps `Switchback.exe`,
+  `scripts/`, shims, `VERSION`, and `build_info.json` together, and runs the new
+  executable's health check. If the health check fails the whole previous
+  bundle is restored, workers are resumed, and the failure is logged in
+  `lane/update.log`. A manual Install / repair supersedes any pending update
+  state, and switching channels discards an update staged for the old channel.
+- **CLI.** `Switchback.exe --version` prints the build identity.
+  `--check-update` runs a signed check and prints the result (add `--json` for
+  machine-readable output). `--apply-update` and `--update-health` are internal
+  entry points used by the apply helper and health check.
+- **Manual downloads.** Release assets include `SHA256SUMS` and its `.sig` so a
+  manual download can be verified against the same offline signing key. The
+  first manual download still relies on HTTPS from GitHub and faces SmartScreen
+  on an unsigned build; manifest signatures protect updates once the public key
+  is embedded in an installed build. There is no Authenticode certificate.
 
 ## Routes
 
@@ -256,6 +305,15 @@ flowing; leave the registration alone.
 shutdown. `Fix port conflict` restarts OpenCode's service through its own CLI
 and re-wires the proxy.
 
+**Shutdown warning `Failed to remove temporary directory: ...\_MEI...`.** Earlier
+builds left the `_MEI` folder as the inherited DLL search directory for
+long-lived children (OpenCode Desktop/CLI, `rust-anything.exe`, WebView2). Any
+child that mapped `VCRUNTIME140.dll` from `_MEI` kept the folder locked after
+Switchback exited. Starting with 0.0.1, Switchback clears the inherited DLL
+directory before spawning anything and keeps `_MEIPASS` only as a process-local
+DLL directory, so new launches clean up normally. Old `_MEI*` leftovers can be
+removed once Switchback and its OpenCode child processes are closed.
+
 **Requests fail fast while WARP is down.** Check whether Strict fail-closed is
 on. In that mode the proxy returns a refusal instead of direct or Tor fallback;
 turn strict mode off if a failed request is worse than a fallback. If the
@@ -284,6 +342,8 @@ than most. The build disables UPX and embeds a version resource to stay out of
 the way of heuristics, which is all it can do. Verify the file against the
 repository, build it yourself, or sign it: `OUC_SIGN_PFX` plus
 `OUC_SIGN_PASSWORD`, or `OUC_SIGN_THUMBPRINT`, with `signtool.exe` on `PATH`.
+The embedded public key protects automatic updates; the first download is
+trusted through HTTPS GitHub until an Authenticode certificate is available.
 
 ## How traffic flows
 
@@ -357,11 +417,39 @@ cd opencode-unlimited
 pip install -r requirements.txt
 ```
 
-Windows executable:
+Windows development baseline (personal/latest-code build):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build_multi_exe.ps1
 ```
+
+This builds the root `Switchback.exe` from the current working tree with a
+non-publishable dev identity (`0.0.0-dev.<commit>`, plus `.dirty` when the tree
+has uncommitted changes). It never reads or modifies `VERSION` or the root
+`build_info.json`, and it does not tag, sign, bundle, or publish anything. Pass
+`-SkipTests` to skip the pre-build test run. `build_exe.ps1` remains the legacy
+`Switchback-Avatar.exe` builder and uses the same shared engine
+(`scripts/build_common.ps1`).
+
+Release wizard (maintainers):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1
+```
+
+The wizard preflights `VERSION`, channel, a clean git tree, an unused tag,
+OpenSSL, the offline signing key, and `gh auth status`. It builds the release
+from `VERSION` into `dist\release\Switchback.exe` without overwriting the root
+baseline, runs tests (unless `-SkipTests`), verifies `--version` and generated
+build metadata, prompts for release notes, and runs `release_tool.py` through
+`bundle -> manifest -> sign -> verify -> checksums`. It prints every artifact
+with its SHA-256 and asks a default-No question before `gh release create
+v<version>`; the wizard never commits or pushes git history. After publishing
+it downloads `/releases/latest/download/stable.json` and its `.sig`, confirms
+the served manifest matches the local signed bytes, and re-verifies the
+signature. If an upload fails, re-run with `-PublishOnly` to retry without
+rebuilding. The wizard currently publishes `stable` (`X.Y.Z`) releases
+only; beta feed publishing is not wired yet.
 
 Tests (Windows; they drive scheduled tasks, the registry and the WARP client):
 
@@ -369,10 +457,23 @@ Tests (Windows; they drive scheduled tasks, the registry and the WARP client):
 python -m unittest discover -s tests -p "test_*.py"
 ```
 
-The suite has 493 unit tests. It covers routing and strict fail-closed mode,
-auto-resume targeting and disabled behavior, edge-pool locking and health gating,
-desktop branding apply/restore/sync, watchdog recovery verification, firewall
-rules, relay wiring/validation, and the reliability/rotation invariants.
+The suite covers routing and strict fail-closed mode, auto-resume targeting and
+disabled behavior, edge-pool locking and health gating, desktop branding
+apply/restore/sync, watchdog recovery verification, firewall rules, relay
+wiring/validation, version identity/channels, signed manifests, update staging,
+transactional apply/rollback and health checks, dashboard update actions,
+onefile child-process isolation, and the reliability/rotation invariants.
+
+Release bundles, manifests, checksums, and signatures are produced offline with
+`scripts/release_tool.py` (`bundle`, `manifest`, `sign`, `checksums`, `verify`);
+the release wizard wraps these steps. `bundle` defaults its executable to
+`dist/release/Switchback.exe`, and `manifest` rejects dev builds or bundles
+whose `VERSION`/`build_info.json` disagree with the requested release. Signing
+keys live in `%USERPROFILE%\.switchback-signing` (or another location outside
+the repository); the tool refuses private keys inside the repo and shells out
+to OpenSSL for signing, while verification uses the app's stdlib code. The
+release manifest and bundle steps are described in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#versioning-and-updates).
 
 The build publishes through a retrying file swap, so an executable that is
 currently running produces a readable error instead of `WinError 5`.

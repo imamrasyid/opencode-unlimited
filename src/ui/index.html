@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Switchback v5.0 - Made by Avatar</title>
+<title>Switchback v0.0.1 - Made by Avatar</title>
 <style>
   /* ============================================================
      Tokens
@@ -659,6 +659,19 @@
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .control-list.has-overflow.can-scroll-down {
+    -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 20px), transparent calc(100% - 2px));
+    mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 20px), transparent calc(100% - 2px));
+  }
+  .control-list.has-overflow.can-scroll-up {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px);
+    mask-image: linear-gradient(to bottom, transparent 0, #000 14px);
+  }
+  .control-list.has-overflow.can-scroll-up.can-scroll-down {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 20px), transparent calc(100% - 2px));
+    mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 20px), transparent calc(100% - 2px));
   }
 
   .ctrl-row {
@@ -697,6 +710,109 @@
   }
 
   .ctrl-title .tag { height: 18px; }
+
+  .modal.update-modal {
+    width: min(500px, calc(100vw - 40px));
+    max-height: calc(100vh - 48px);
+    overflow-y: auto;
+  }
+  .modal.startup-update-modal {
+    width: min(460px, calc(100vw - 40px));
+  }
+  .modal.startup-update-modal .modal-actions {
+    margin-top: 14px;
+    padding-top: 11px;
+    border-top: 1px solid var(--line);
+  }
+  #startupUpdateModal { z-index: 82; }
+  .startup-update-actions { flex-wrap: wrap; }
+  .startup-update-actions #btnStartupUpdateLater { margin-right: auto; }
+  .update-modal-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .update-modal-sub {
+    margin-top: 3px;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--text-3);
+  }
+  .update-channel-field {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-top: 14px;
+    padding: 11px 0;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+  .update-channel-field > div { min-width: 0; }
+  .update-channel-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text);
+  }
+  .update-channel-help {
+    margin-top: 2px;
+    font-size: 10.5px;
+    line-height: 1.45;
+    color: var(--text-3);
+  }
+  .update-channel {
+    flex: 0 0 auto;
+    height: 26px;
+    padding: 0 22px 0 8px;
+    font-size: 11px;
+  }
+  .update-detail {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 12px;
+  }
+  .update-status {
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--text-2);
+    overflow-wrap: anywhere;
+  }
+  .update-meta {
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--text-3);
+    overflow-wrap: anywhere;
+  }
+  .update-notes {
+    display: none;
+    max-height: 120px;
+    overflow-y: auto;
+    margin-top: 4px;
+    padding: 9px 10px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: #0b0c0f;
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--text-2);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .update-notes.show { display: block; }
+  .update-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 14px;
+  }
+  .update-modal .modal-actions {
+    margin-top: 14px;
+    padding-top: 11px;
+    border-top: 1px solid var(--line);
+  }
 
   .switch {
     position: relative;
@@ -921,7 +1037,7 @@
     position: fixed;
     left: 0;
     top: 0;
-    z-index: 70;
+    z-index: 100;
     width: max-content;
     max-width: 320px;
     padding: 7px 9px 8px;
@@ -953,7 +1069,7 @@
     position: fixed;
     left: 50%;
     bottom: 38px;
-    z-index: 65;
+    z-index: 95;
     max-width: min(560px, calc(100vw - 40px));
     padding: 8px 13px;
     border: 1px solid var(--line-2);
@@ -982,6 +1098,7 @@
     transition: opacity 0.15s ease;
   }
   .modal-backdrop.show { opacity: 1; pointer-events: auto; }
+  #modalBg { z-index: 85; }
 
   .modal {
     width: min(420px, calc(100vw - 40px));
@@ -1045,7 +1162,7 @@
         </svg>
       </div>
       <div class="brand-text">
-        <div class="brand-title">Switchback <span class="ver">5.0</span></div>
+        <div class="brand-title">Switchback <span id="appVersion" class="ver" title="Release channel: stable">0.0.1</span></div>
         <div class="brand-sub">Egress control</div>
       </div>
     </div>
@@ -1128,6 +1245,15 @@
               data-tip-title="Connect or disconnect Cloudflare WARP"
               data-tip-body="Toggles the Cloudflare WARP tunnel directly. Strict mode refuses requests while WARP is down; standard mode keeps OpenCode usable through the local fallback chain.">
         Connect WARP
+      </button>
+      <button id="btnOpenUpdate" class="btn"
+              data-tip-title="Check for updates"
+              data-tip-body="Opens the Update dialog and checks the signed release manifest for your selected channel. Nothing is downloaded or installed without your confirmation.">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          <path d="M13.4 2.4v3.1h-3.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span data-label>Check Update</span>
       </button>
     </section>
 
@@ -1502,7 +1628,7 @@
 
   <div id="toast" class="toast"></div>
 
-  <div id="modalBg" class="modal-backdrop">
+  <div id="modalBg" class="modal-backdrop" aria-hidden="true">
     <div class="modal">
       <h3 id="modalTitle">Confirm action</h3>
       <p id="modalBody"></p>
@@ -1513,11 +1639,84 @@
     </div>
   </div>
 
+  <div id="updateModal" class="modal-backdrop" role="dialog" aria-modal="true"
+       aria-labelledby="updateModalTitle" aria-hidden="true">
+    <div class="modal update-modal" id="updateCard">
+      <div class="update-modal-head">
+        <div>
+          <h3 id="updateModalTitle">Update Switchback</h3>
+          <div class="update-modal-sub">Signed releases for the selected channel. Nothing is downloaded or installed until you confirm.</div>
+        </div>
+        <span id="updateTag" class="tag">Up to date</span>
+      </div>
+      <div class="update-channel-field">
+        <div>
+          <div class="update-channel-label">Release channel</div>
+          <div class="update-channel-help">Stable gets tested builds; beta gets preview builds. Switching channels discards any update staged for the previous channel.</div>
+        </div>
+        <select id="selUpdateChannel" class="select-sm update-channel"
+                data-tip-title="Release channel"
+                data-tip-body="Stable receives tested releases. Beta receives preview builds from the beta channel; switching channels discards an update staged for the previous channel.">
+          <option value="stable">Stable</option>
+          <option value="beta">Beta</option>
+        </select>
+      </div>
+      <div class="update-detail">
+        <div id="updateStatus" class="update-status">Switchback 0.0.1 &bull; stable</div>
+        <div id="updateMeta" class="update-meta"></div>
+        <div id="updateNotes" class="update-notes"></div>
+      </div>
+      <div class="update-actions">
+        <button id="btnCheckUpdate" class="btn btn-sm"
+                data-tip-title="Check for updates"
+                data-tip-body="Fetches the signed release manifest for the selected channel over HTTPS. Nothing is downloaded or installed without your confirmation.">Check for updates</button>
+        <button id="btnDownloadUpdate" class="btn btn-sm btn-primary"
+                data-tip-title="Download and verify update"
+                data-tip-body="Downloads the release bundle, verifies its RSA signature, size, and SHA-256 hashes, and stages it. The running install is not changed yet.">Download</button>
+        <button id="btnInstallUpdate" class="btn btn-sm btn-hop"
+                data-tip-title="Install staged update"
+                data-tip-body="Closes Switchback, backs up the current files, installs the verified bundle, checks that the new version starts, and reopens the dashboard. Rolls back automatically if the health check fails.">Install &amp; restart</button>
+      </div>
+      <div class="modal-actions">
+        <button id="btnCloseUpdate" class="btn btn-sm">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="startupUpdateModal" class="modal-backdrop" role="dialog" aria-modal="true"
+       aria-labelledby="startupUpdateTitle" aria-hidden="true">
+    <div class="modal startup-update-modal">
+      <div class="update-modal-head">
+        <div>
+          <h3 id="startupUpdateTitle">Checking for updates</h3>
+          <div class="update-modal-sub" id="startupUpdateSub">Reading the signed release feed...</div>
+        </div>
+        <span id="startupUpdateTag" class="tag warn">Checking</span>
+      </div>
+      <div class="update-detail">
+        <div id="startupUpdateStatus" class="update-status"></div>
+        <div id="startupUpdateMeta" class="update-meta"></div>
+        <div id="startupUpdateNotes" class="update-notes"></div>
+      </div>
+      <div class="modal-actions startup-update-actions">
+        <button id="btnStartupUpdateLater" class="btn btn-sm">Later</button>
+        <button id="btnStartupUpdateDetails" class="btn btn-sm">Details</button>
+        <button id="btnStartupUpdateNow" class="btn btn-sm btn-primary">Update now</button>
+      </div>
+    </div>
+  </div>
+
 <script>
   let state = null;
   let activeTab = "guard";
   let activeModeTab = null;
   let busyIds = new Set();
+  let startupPromptHandled = false;
+  let updateFlowRunning = false;
+  let pendingDownloadInstall = false;
+  let downloadFlowStartedAt = 0;
+  let updateJobBaselineCaptured = false;
+  let lastFinishedUpdateJobKey = "";
 
   const $ = (id) => document.getElementById(id);
 
@@ -1664,12 +1863,267 @@
     });
   }
 
+  function renderUpdate(u) {
+    const tagEl = $("updateTag");
+    if (!tagEl) return;
+    u = u || {};
+    const job = u.job || {};
+    const avail = u.available || {};
+    const status = String(u.status || "idle");
+    const current = u.current_version || "";
+    const channel = u.channel || "stable";
+    const running = !!job.running;
+    const jobKind = String(job.kind || "");
+    const activeApply = status === "applying" || status === "pending_health";
+    const staged = !!u.staged && status === "staged";
+    const hasAvailable = !!u.update_available && !staged;
+    const target = u.target_version || u.available_version || avail.version || "";
+
+    let tagText = "Up to date";
+    let tagClass = "ok";
+    if (running) {
+      tagText = jobKind === "check" ? "Checking" : jobKind === "download" ? "Downloading" : "Installing";
+      tagClass = "warn";
+    } else if (activeApply) {
+      tagText = "Installing";
+      tagClass = "warn";
+    } else if (staged || u.can_install) {
+      tagText = "Ready to install";
+      tagClass = "ok";
+    } else if (hasAvailable) {
+      tagText = "Update available";
+      tagClass = "ok";
+    } else if (status === "failed" || u.last_error) {
+      tagText = "Update failed";
+      tagClass = "bad";
+    } else if (status === "rolled_back") {
+      tagText = "Rolled back";
+      tagClass = "warn";
+    } else if (u.last_check_error) {
+      tagText = "Check failed";
+      tagClass = "warn";
+    } else if (status === "committed") {
+      tagText = "Updated";
+      tagClass = "ok";
+    }
+    setTag(tagEl, tagText, tagClass);
+
+    const sel = $("selUpdateChannel");
+    if (sel && !busyIds.has("selUpdateChannel")) sel.value = channel;
+    if (sel) sel.disabled = running || activeApply;
+
+    const statusEl = $("updateStatus");
+    if (statusEl) {
+      let headline = `Switchback ${current || "?"} \u2022 ${channel}`;
+      if (target && (hasAvailable || staged || activeApply)) headline += ` \u2192 ${target}`;
+      statusEl.textContent = headline;
+    }
+
+    const metaParts = [];
+    if (running && job.message) metaParts.push(job.message);
+    else if (u.message) metaParts.push(u.message);
+    if (staged && u.bundle_size) {
+      metaParts.push(`Staged bundle: ${(u.bundle_size / 1048576).toFixed(1)} MB, signature verified`);
+    } else if (hasAvailable && avail.bundle_size) {
+      metaParts.push(`Download size: ${(avail.bundle_size / 1048576).toFixed(1)} MB`);
+    }
+    if (avail.requires_admin) metaParts.push("Requires Administrator approval");
+    if (u.last_check_error) metaParts.push(`Last check error: ${u.last_check_error}`);
+    if (u.last_error && u.last_error !== u.last_check_error) metaParts.push(`Last error: ${u.last_error}`);
+    const metaEl = $("updateMeta");
+    if (metaEl) metaEl.textContent = metaParts.join(" \u2022 ");
+
+    const notesEl = $("updateNotes");
+    if (notesEl) {
+      const notes = String(avail.notes || "").trim();
+      notesEl.textContent = notes;
+      notesEl.classList.toggle("show", !!notes);
+    }
+
+    const btnCheck = $("btnCheckUpdate");
+    const btnDownload = $("btnDownloadUpdate");
+    const btnInstall = $("btnInstallUpdate");
+    if (btnCheck) btnCheck.disabled = running || activeApply;
+    if (btnDownload) btnDownload.disabled = running || activeApply || staged || !hasAvailable;
+    if (btnInstall) btnInstall.disabled = running || activeApply || !(staged || u.can_install);
+
+    if (running) triggerFastPoll(15000);
+
+    const finishedJobKey = !running && job.finished_at > 0
+      ? `${job.kind}:${job.started_at}:${job.finished_at}`
+      : "";
+    if (!updateJobBaselineCaptured) {
+      updateJobBaselineCaptured = true;
+      lastFinishedUpdateJobKey = finishedJobKey;
+    } else if (finishedJobKey && finishedJobKey !== lastFinishedUpdateJobKey) {
+      lastFinishedUpdateJobKey = finishedJobKey;
+      if (job.ok === false && job.message) showToast(job.message);
+    }
+
+    if (
+      pendingDownloadInstall
+      && job.kind === "download"
+      && !job.running
+      && job.finished_at > 0
+      && (!downloadFlowStartedAt || job.started_at === downloadFlowStartedAt)
+    ) {
+      if (job.ok === true) {
+        pendingDownloadInstall = false;
+        downloadFlowStartedAt = 0;
+        triggerFastPoll(60000);
+        updateFlowRunning = true;
+        runAction("btnInstallUpdate", () => window.pywebview.api.install_update(), "Installing...")
+          .finally(() => { updateFlowRunning = false; });
+      } else if (job.ok === false) {
+        pendingDownloadInstall = false;
+        downloadFlowStartedAt = 0;
+      }
+    }
+
+    renderStartupUpdate(u);
+  }
+
+  function openStartupUpdateModal() {
+    const modal = $("startupUpdateModal");
+    if (!modal || modal.classList.contains("show")) return;
+    modal.classList.add("show");
+    modal.setAttribute("aria-hidden", "false");
+    const laterBtn = $("btnStartupUpdateLater");
+    if (laterBtn) laterBtn.focus();
+  }
+
+  function closeStartupUpdateModal() {
+    const modal = $("startupUpdateModal");
+    if (!modal) return;
+    if (modal.contains(document.activeElement)) document.activeElement.blur();
+    modal.classList.remove("show");
+    modal.setAttribute("aria-hidden", "true");
+  }
+
+  function dismissStartupUpdatePrompt() {
+    startupPromptHandled = true;
+    closeStartupUpdateModal();
+  }
+
+  function renderStartupUpdate(u) {
+    const modal = $("startupUpdateModal");
+    if (!modal) return;
+    const sc = u.startup_check || {};
+    const mode = String(sc.state || "skipped");
+    if (mode === "disabled" || mode === "skipped") {
+      if (modal.classList.contains("show")) closeStartupUpdateModal();
+      return;
+    }
+    if (mode === "pending") triggerFastPoll(15000);
+    if (!startupPromptHandled && (mode === "pending" || mode === "done")) {
+      openStartupUpdateModal();
+    }
+    if (!modal.classList.contains("show")) return;
+
+    const titleEl = $("startupUpdateTitle");
+    const subEl = $("startupUpdateSub");
+    const tagEl = $("startupUpdateTag");
+    const statusEl = $("startupUpdateStatus");
+    const metaEl = $("startupUpdateMeta");
+    const notesEl = $("startupUpdateNotes");
+    const btnDetails = $("btnStartupUpdateDetails");
+    const btnNow = $("btnStartupUpdateNow");
+    const current = String(sc.current_version || u.current_version || "");
+    const channel = String(sc.channel || u.channel || "stable");
+
+    if (mode === "pending") {
+      titleEl.textContent = "Checking for updates";
+      subEl.textContent = "Reading the signed release feed over HTTPS...";
+      setTag(tagEl, "Checking", "warn");
+      statusEl.textContent = `Switchback ${current || "?"} \u2022 ${channel}`;
+      metaEl.textContent = "This only checks the signed manifest. Nothing is downloaded or installed automatically.";
+      notesEl.textContent = "";
+      notesEl.classList.remove("show");
+      if (btnDetails) {
+        btnDetails.disabled = true;
+        btnDetails.style.display = "";
+      }
+      if (btnNow) {
+        btnNow.style.display = "none";
+        btnNow.disabled = true;
+      }
+      return;
+    }
+
+    const ok = !!sc.ok;
+    const available = ok && !!sc.available;
+    const target = String(sc.version || u.available_version || "");
+    let notes = String(sc.notes || "").trim();
+    if (!notes && u.available && String(u.available.version || "") === target) {
+      notes = String(u.available.notes || "").trim();
+    }
+    notesEl.textContent = notes;
+    notesEl.classList.toggle("show", !!notes);
+    if (btnDetails) {
+      btnDetails.disabled = false;
+      btnDetails.style.display = "";
+    }
+    if (btnNow) {
+      btnNow.style.display = available ? "" : "none";
+      btnNow.disabled = !available || updateFlowRunning || !!((u.job || {}).running);
+    }
+
+    if (available) {
+      const size = Number(sc.bundle_size || (u.available && u.available.bundle_size) || 0);
+      const requiresAdmin = !!(sc.requires_admin || (u.available && u.available.requires_admin));
+      const ready = !!(u.staged || u.can_install)
+        && (!u.target_version || !sc.version || u.target_version === sc.version);
+      titleEl.textContent = "Update available";
+      subEl.textContent = `A newer signed release is available on the ${channel} channel.`;
+      setTag(tagEl, "Update available", "ok");
+      statusEl.textContent = `Switchback ${current || "?"} \u2192 ${target || "new version"}`;
+      const metaParts = [];
+      if (ready) metaParts.push("Already downloaded and verified");
+      else if (size > 0) metaParts.push(`Download size: ${(size / 1048576).toFixed(1)} MB`);
+      if (requiresAdmin) metaParts.push("Requires Administrator approval");
+      metaParts.push("Signed manifest verified");
+      metaEl.textContent = metaParts.join(" \u2022 ");
+      return;
+    }
+
+    if (ok) {
+      titleEl.textContent = "Switchback is up to date";
+      subEl.textContent = `You are running the latest release on the ${channel} channel.`;
+      setTag(tagEl, "Up to date", "ok");
+      statusEl.textContent = `Switchback ${current || "?"} \u2022 ${channel}`;
+      let reason = String(sc.reason || "").trim();
+      if (!reason || /^candidate .* is not newer/i.test(reason)) {
+        reason = "No newer signed release is available.";
+      }
+      metaEl.textContent = reason;
+      return;
+    }
+
+    titleEl.textContent = "Couldn't check for updates";
+    subEl.textContent = "Switchback is still ready to use. You can retry from the Update dialog.";
+    setTag(tagEl, "Check failed", "warn");
+    statusEl.textContent = `Switchback ${current || "?"} \u2022 ${channel}`;
+    metaEl.textContent = String(
+      sc.error || u.last_check_error || "The update service could not be reached."
+    ).trim();
+  }
+
   function renderState(s) {
     state = s;
     const w = s.warp;
     const sv = s.services;
     const ln = s.lane;
     const st = s.stats;
+
+    const ver = s.version || {};
+    if (ver.current) {
+      document.title = `Switchback v${ver.current} - Made by Avatar`;
+      const verBadge = $("appVersion");
+      if (verBadge) {
+        verBadge.textContent = ver.current;
+        verBadge.title = `Release channel: ${ver.channel || "stable"}`;
+      }
+    }
 
     renderHealth(s);
 
@@ -1972,7 +2426,18 @@
       }
     }
 
+    renderUpdate(s.update || {});
     renderLogs();
+    syncControlListScroll();
+  }
+
+  function syncControlListScroll() {
+    const list = document.querySelector(".control-list");
+    if (!list) return;
+    const max = list.scrollHeight - list.clientHeight;
+    list.classList.toggle("has-overflow", max > 1);
+    list.classList.toggle("can-scroll-up", max > 1 && list.scrollTop > 1);
+    list.classList.toggle("can-scroll-down", max > 1 && list.scrollTop < max - 1);
   }
 
   async function refresh(forceEgress = false) {
@@ -2009,6 +2474,7 @@
         el.disabled = false;
         if (origText !== null) labelEl.textContent = origText;
       }
+      if (state && state.update) renderUpdate(state.update);
     }
   }
 
@@ -2016,11 +2482,35 @@
     $("modalTitle").textContent = title;
     $("modalBody").textContent = body;
     $("modalBg").classList.add("show");
+    $("modalBg").setAttribute("aria-hidden", "false");
     $("modalConfirm").onclick = async () => {
       $("modalBg").classList.remove("show");
+      $("modalBg").setAttribute("aria-hidden", "true");
       await onConfirm();
     };
-    $("modalCancel").onclick = () => $("modalBg").classList.remove("show");
+    $("modalCancel").onclick = () => {
+      $("modalBg").classList.remove("show");
+      $("modalBg").setAttribute("aria-hidden", "true");
+    };
+  }
+
+  function openUpdateModal() {
+    const modal = $("updateModal");
+    if (!modal) return;
+    renderUpdate((state && state.update) || {});
+    modal.classList.add("show");
+    modal.setAttribute("aria-hidden", "false");
+    const closeBtn = $("btnCloseUpdate");
+    if (closeBtn) closeBtn.focus();
+  }
+
+  function closeUpdateModal() {
+    const modal = $("updateModal");
+    if (!modal || !modal.classList.contains("show")) return;
+    modal.classList.remove("show");
+    modal.setAttribute("aria-hidden", "true");
+    const trigger = $("btnOpenUpdate");
+    if (trigger) trigger.focus();
   }
 
   // Hover Explanation Engine (Floating Tooltip + Pinned Feature Inspector)
@@ -2265,6 +2755,107 @@
   };
   $("btnOpenFolder").onclick = () => window.pywebview.api.open_logs_folder();
   $("btnInstallRepair").onclick = () => runAction("btnInstallRepair", () => window.pywebview.api.install_or_repair(), "Repairing...");
+  $("selUpdateChannel").onchange = (e) => runAction("selUpdateChannel", () => window.pywebview.api.set_update_channel(e.target.value), "Saving...");
+  $("btnOpenUpdate").onclick = () => {
+    openUpdateModal();
+    const job = (state && state.update && state.update.job) || {};
+    if (!job.running && !busyIds.has("btnCheckUpdate")) {
+      const checkBtn = $("btnCheckUpdate");
+      if (checkBtn) checkBtn.click();
+    }
+  };
+  $("btnCloseUpdate").onclick = closeUpdateModal;
+  $("updateModal").addEventListener("click", (e) => {
+    if (e.target === $("updateModal")) closeUpdateModal();
+  });
+  $("btnStartupUpdateLater").onclick = dismissStartupUpdatePrompt;
+  $("startupUpdateModal").addEventListener("click", (e) => {
+    if (e.target === $("startupUpdateModal")) dismissStartupUpdatePrompt();
+  });
+  $("btnStartupUpdateDetails").onclick = () => {
+    dismissStartupUpdatePrompt();
+    openUpdateModal();
+  };
+  $("btnStartupUpdateNow").onclick = () => {
+    const u = (state && state.update) || {};
+    const sc = u.startup_check || {};
+    const hasUpdate = (sc.ok && sc.available) || u.update_available || u.staged || u.can_install;
+    if (!hasUpdate) return;
+    const target = String(sc.version || u.available_version || u.target_version || "the new version");
+    const ready = !!(u.staged || u.can_install)
+      && (!u.target_version || !sc.version || u.target_version === sc.version);
+    if (ready) {
+      confirmDialog(
+        "Install update?",
+        `Install ${target} now? Switchback will close, install the verified update, verify it starts, and reopen. Your chats and OpenCode configuration are untouched.`,
+        () => {
+          dismissStartupUpdatePrompt();
+          openUpdateModal();
+          triggerFastPoll(30000);
+          runAction("btnInstallUpdate", () => window.pywebview.api.install_update(), "Installing...");
+        }
+      );
+      return;
+    }
+    confirmDialog(
+      `Update to ${target}?`,
+      "Switchback will download and verify the signed update, then close, install it, verify it starts, and reopen. Your chats and OpenCode configuration are untouched.",
+      () => {
+        dismissStartupUpdatePrompt();
+        openUpdateModal();
+        startDownloadAndInstall();
+      }
+    );
+  };
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if ($("modalBg").classList.contains("show")) return;
+    if ($("startupUpdateModal").classList.contains("show")) {
+      dismissStartupUpdatePrompt();
+      return;
+    }
+    closeUpdateModal();
+  });
+  $("btnCheckUpdate").onclick = () => {
+    triggerFastPoll(15000);
+    runAction("btnCheckUpdate", () => window.pywebview.api.check_update(), "Checking...");
+  };
+  $("btnDownloadUpdate").onclick = () => {
+    triggerFastPoll(30000);
+    runAction("btnDownloadUpdate", () => window.pywebview.api.download_update(), "Downloading...");
+  };
+  $("btnInstallUpdate").onclick = () => {
+    const u = (state && state.update) || {};
+    const target = u.target_version || u.available_version || "the new version";
+    confirmDialog(
+      "Install update?",
+      `Switchback will close, install ${target}, verify it starts, and reopen. Your chats and OpenCode configuration are untouched.`,
+      () => {
+        triggerFastPoll(30000);
+        runAction("btnInstallUpdate", () => window.pywebview.api.install_update(), "Installing...");
+      }
+    );
+  };
+  async function startDownloadAndInstall() {
+    if (pendingDownloadInstall) return;
+    triggerFastPoll(30000);
+    try {
+      const res = await window.pywebview.api.download_update();
+      if (!res || !res.started) {
+        showToast((res && res.message) || "Could not start the update download.");
+        await refresh(true);
+        return;
+      }
+      downloadFlowStartedAt = Number(res.started_at || 0);
+      pendingDownloadInstall = true;
+      if (res.message) showToast(res.message);
+      await refresh(true);
+    } catch (err) {
+      pendingDownloadInstall = false;
+      downloadFlowStartedAt = 0;
+      showToast("Update failed: " + err);
+    }
+  }
   $("btnUninstall").onclick = () => {
     confirmDialog(
       "Uninstall Switchback?",
@@ -2312,6 +2903,17 @@
     };
     refresh(true).finally(() => setTimeout(tick, 3000));
   }
+
+  const controlListEl = document.querySelector(".control-list");
+  if (controlListEl) {
+    controlListEl.addEventListener("scroll", syncControlListScroll, { passive: true });
+    if (window.ResizeObserver) {
+      new ResizeObserver(syncControlListScroll).observe(controlListEl);
+    }
+  }
+  window.addEventListener("resize", syncControlListScroll);
+  window.addEventListener("load", syncControlListScroll);
+  syncControlListScroll();
 
   // Handle immediate injection, pywebviewready event, and fallback interval
   window.addEventListener("pywebviewready", installApiTokenGuard);

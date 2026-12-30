@@ -1889,6 +1889,59 @@ class ChildEnvironmentIsolationTests(unittest.TestCase):
             text = (bin_dir / "opencode.cmd").read_text(encoding="ascii")
             self.assertIn('set "PYINSTALLER_RESET_ENVIRONMENT=1"', text)
 
+    def test_clear_pyinstaller_dll_directory_is_noop_for_dev_runs(self) -> None:
+        with mock.patch.object(ouc_common.sys, "frozen", False, create=True), mock.patch.object(
+            ouc_common.ctypes, "WinDLL"
+        ) as win_dll, mock.patch.object(ouc_common.os, "add_dll_directory") as add_dir:
+            self.assertFalse(ouc_common.clear_pyinstaller_dll_directory())
+
+        win_dll.assert_not_called()
+        add_dir.assert_not_called()
+
+    def test_clear_pyinstaller_dll_directory_detaches_meipass(self) -> None:
+        set_dll_directory = mock.Mock(return_value=1)
+        kernel32 = mock.Mock(SetDllDirectoryW=set_dll_directory)
+        handle = object()
+        prior = ouc_common._MEI_DLL_DIRECTORY_HANDLE
+        ouc_common._MEI_DLL_DIRECTORY_HANDLE = None
+        try:
+            with mock.patch.object(
+                ouc_common.sys, "platform", "win32"
+            ), mock.patch.object(
+                ouc_common.sys, "frozen", True, create=True
+            ), mock.patch.object(
+                ouc_common.sys, "_MEIPASS", r"C:\Temp\_MEI00004f942", create=True
+            ), mock.patch.object(
+                ouc_common.ctypes, "WinDLL", return_value=kernel32
+            ) as win_dll, mock.patch.object(
+                ouc_common.os, "add_dll_directory", return_value=handle
+            ) as add_dir:
+                self.assertTrue(ouc_common.clear_pyinstaller_dll_directory())
+                self.assertTrue(ouc_common.clear_pyinstaller_dll_directory())
+
+            win_dll.assert_called_with("kernel32", use_last_error=True)
+            set_dll_directory.assert_called_with(None)
+            add_dir.assert_called_once_with(r"C:\Temp\_MEI00004f942")
+            self.assertIs(ouc_common._MEI_DLL_DIRECTORY_HANDLE, handle)
+        finally:
+            ouc_common._MEI_DLL_DIRECTORY_HANDLE = prior
+
+    def test_main_clears_inherited_dll_directory_before_any_child_spawn(self) -> None:
+        events: list[str] = []
+        with mock.patch.object(
+            avatar_ui,
+            "clear_pyinstaller_dll_directory",
+            side_effect=lambda: events.append("clear") or True,
+        ), mock.patch.object(
+            avatar_ui,
+            "_run_cli_mode",
+            side_effect=lambda argv: events.append("cli") or 0,
+        ):
+            rc = avatar_ui.main()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, ["clear", "cli"])
+
 
 class ProxyCredentialRedactionTests(unittest.TestCase):
     def test_url_credentials_are_masked_but_host_stays_readable(self) -> None:
