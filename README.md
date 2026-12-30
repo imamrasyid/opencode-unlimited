@@ -438,7 +438,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1
 ```
 
 The wizard preflights `VERSION`, channel, a clean git tree, an unused tag,
-OpenSSL, the offline signing key, and `gh auth status`. It builds the release
+OpenSSL, the offline signing key, `gh auth status`, and that the GitHub
+repository is public (the updater fetches release assets without
+authentication). It builds the release
 from `VERSION` into `dist\release\Switchback.exe` without overwriting the root
 baseline, runs tests (unless `-SkipTests`), verifies `--version` and generated
 build metadata, prompts for release notes, and runs `release_tool.py` through

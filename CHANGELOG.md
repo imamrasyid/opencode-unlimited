@@ -60,8 +60,10 @@ updater for Windows.
   artifact/SHA-256 table, default-No GitHub publish confirmation, draft
   creation with per-asset upload retries, draft publication, published manifest
   byte/signature verification, and `-PublishOnly` resume without rebuilding;
-  it never commits or pushes. Release metadata keeps `built_at` as ISO-8601 UTC
-  instead of a locale-formatted timestamp. `_attach_parent_console` now preserves redirected stdout/stderr so the
+  it never commits or pushes. Preflight requires a public GitHub repository
+  because the in-app updater fetches release assets unauthenticated. Release
+  metadata keeps `built_at` as ISO-8601 UTC instead of a locale-formatted
+  timestamp. `_attach_parent_console` now preserves redirected stdout/stderr so the
   wizard can capture `Switchback.exe --version`.
 - **Fixed `_MEI` shutdown cleanup warning.** `clear_pyinstaller_dll_directory()`
   clears the onefile bootloader's inherited DLL search directory at the start

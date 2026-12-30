@@ -601,6 +601,22 @@ function Invoke-ReleaseWizard {
         throw "GitHub CLI is not authenticated. Run 'gh auth login' first.`n$($ghStatus.Output)"
     }
 
+    $repoView = Invoke-ToolCapture "gh" @(
+        "repo", "view", $Repo,
+        "--json", "isPrivate,visibility"
+    )
+    if ($repoView.ExitCode -ne 0) {
+        throw "Cannot read GitHub repository metadata for ${Repo}: $($repoView.Output)"
+    }
+    try {
+        $repoInfo = $repoView.StdOut | ConvertFrom-Json
+    } catch {
+        throw "Cannot parse gh repo view output for ${Repo}: $($_.Exception.Message)"
+    }
+    if ([bool]$repoInfo.isPrivate) {
+        throw "GitHub repository $Repo is private. Switchback update checks fetch release assets without authentication, so the release feed must be public. Make the repository public (or switch to a public release host) before publishing."
+    }
+
     if (-not $PublishOnly) {
         $existingRelease = Get-GitHubReleaseInfo -Repo $Repo -Tag $tag
         if ($null -ne $existingRelease) {

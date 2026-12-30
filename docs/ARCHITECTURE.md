@@ -502,8 +502,9 @@ from `avatar_ui._WORKER_FILES` via AST and extended with `versioning.py`,
 or state schema.
 
 The interactive release wizard wraps a release build and those tools on the
-maintainer's machine; it requires a clean tree, OpenSSL, the offline key, and
-`gh auth login`:
+maintainer's machine; it requires a clean tree, OpenSSL, the offline key,
+`gh auth login`, and a public GitHub repository (release assets in a private
+repository cannot be fetched by the unauthenticated in-app updater):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1
